@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude Kitty command bridge
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 "%h/.local/lib/claude-kitty-runner/bridge.py" --config "@CONFIG_PATH@" --serve
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,20 @@
+{
+  "name": "monkey",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Personal userscripts for Violentmonkey",
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "gist:generate": "node scripts/gist-generate.mjs",
+    "sync": "node scripts/sync-shared.mjs",
+    "sync:check": "node scripts/sync-shared.mjs --check",
+    "sync-gist": "node scripts/sync-gist.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "jsdom": "^26.0.0"
+  }
+}

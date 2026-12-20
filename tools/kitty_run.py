@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # kitty_run: type one command verbatim into a dedicated kitty window, print its output, return its exit status.
-# version: 0.1.0
+# version: 0.1.1
 # usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-t SECONDS] 'COMMAND'
 # kitty:  needs a running kitty with remote control on a socket, for example
 #         kitty --listen-on unix:/run/user/1000/kitty.sock -o allow_remote_control=socket-only

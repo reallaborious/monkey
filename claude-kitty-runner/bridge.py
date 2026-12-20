@@ -12,7 +12,9 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -29,11 +31,12 @@ DEFAULT_CONFIG = APP_DIR / "config.json"
 DEFAULT_TOKEN = APP_DIR / "token"
 DEFAULT_PENDING = APP_DIR / "pending.json"
 DEFAULT_ACTIVE = APP_DIR / "active.json"
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 MAX_ACKNOWLEDGED_JOB_IDS = 128
 MAX_RETAINED_RESULTS = 64
 # A job in one of these states no longer reserves the Runner.
 TERMINAL_STATUSES = frozenset({"completed", "aborted", "lost", "released"})
+RUNNERS = frozenset({"kitty_run", "legacy"})
 
 SHELL_SNIPPET = """# >>> claude-kitty-runner >>>
 # The bridge runs commands only in the Kitty window where claude-runner-on was run.
@@ -63,6 +66,7 @@ class Job:
     output_truncated: bool = False
     error: str = ""
     error_type: str = ""
+    cwd: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -91,6 +95,12 @@ def default_config() -> dict[str, Any]:
         "max_command_bytes": 65536,
         "max_output_bytes": 1000000,
         "window_shells": ["bash", "zsh"],
+        # How a command reaches the shell. "kitty_run": kitty_run.py types it verbatim into a dedicated "claude"
+        # window, so that window's history shows the real command. "legacy": the previous base64/eval wrapper typed
+        # into the activated window itself (set this to roll back without reinstalling).
+        "runner": "kitty_run",
+        # Empty: kitty_run.py next to bridge.py (installed), else tools/kitty_run.py of the repository checkout.
+        "kitty_run_path": "",
         # Refuse new commands while a program runs in the Runner window, and release a job
         # automatically when the shell is back at its prompt without the completion marker.
         # Needs Kitty shell integration (the at_prompt field of `kitten @ ls`).
@@ -170,6 +180,10 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
             raise BridgeError(key + " must be a number from " + str(minimum) + " to " + str(maximum) + ".", "configuration", 500)
     if not isinstance(config.get("prompt_check"), bool):
         raise BridgeError("prompt_check must be true or false.", "configuration", 500)
+    if config.get("runner") not in RUNNERS:
+        raise BridgeError("runner must be one of: " + ", ".join(sorted(RUNNERS)) + ".", "configuration", 500)
+    if not isinstance(config.get("kitty_run_path"), str):
+        raise BridgeError("kitty_run_path must be a string.", "configuration", 500)
     password_file = str(config.get("kitty_password_file") or "")
     if password_file:
         try:
@@ -356,6 +370,55 @@ def read_activation(path: Path) -> dict[str, Any]:
     return value
 
 
+def kitty_run_script(config: dict[str, Any]) -> Path:
+    """The kitty_run.py to use: the configured path, else the one installed next to bridge.py, else the checkout's."""
+    configured = str(config.get("kitty_run_path") or "")
+    if configured:
+        return Path(configured).expanduser()
+    here = Path(__file__).resolve()
+    beside = here.with_name("kitty_run.py")
+    return beside if beside.is_file() else here.parents[1] / "tools" / "kitty_run.py"
+
+
+def kitty_run_environment(config: dict[str, Any]) -> dict[str, str]:
+    env = dict(os.environ)
+    kitten = shutil.which(str(config.get("kitten_binary") or "kitten"))
+    if kitten:
+        env["KITTY_RUN_KITTEN"] = kitten
+    password_file = str(config.get("kitty_password_file") or "")
+    if password_file:
+        env["KITTY_RUN_PASSWORD_FILE"] = password_file
+    return env
+
+
+def interpret_kitty_run(returncode: int, stdout: bytes, stderr: bytes, max_bytes: int) -> dict[str, Any]:
+    """Map one finished kitty_run.py to a job outcome.
+
+    kitty_run.py writes to its own stderr only when it fails, and the command's output only to stdout, so a silent
+    stderr means the exit status is the command's. Its own failure codes (2, 3, 4, 124) are then never mistaken for one.
+    """
+    output = stdout.decode("utf-8", errors="replace")
+    if output.endswith("\n"):
+        output = output[:-1]  # the shell's own newline after the last line
+    limited, truncated = limit_output(output, max_bytes)
+    message = stderr.decode("utf-8", errors="replace").strip()
+    outcome: dict[str, Any] = {"output": limited, "truncated": truncated, "exit_code": None, "error": "", "error_type": ""}
+    if returncode < 0:
+        outcome.update(status="lost", error="kitty_run.py was stopped by signal " + str(-returncode) + ". The command may have run; it was not re-run.", error_type="runner_stopped")
+    elif not message:
+        outcome.update(status="completed", exit_code=returncode)
+    elif returncode == 3:
+        busy = "another kitty_run" in message
+        outcome.update(status="aborted", error=message, error_type="runner_busy" if busy else "shell_busy")
+    elif returncode == 124:
+        outcome.update(status="lost", error=message + " The command was not re-run.", error_type="execution_timeout")
+    elif returncode == 4:
+        outcome.update(status="lost", error=message + " The command was not re-run.", error_type="no_result")
+    else:
+        outcome.update(status="aborted", error=message[:600], error_type="runner_failed")
+    return outcome
+
+
 class KittyClient:
     def __init__(self, config: dict[str, Any], socket_path: str, window_id: int):
         self.config = config
@@ -460,6 +523,8 @@ class BridgeState:
         self.active_job_id: str | None = None
         # Tests inject a fake client; production builds one per job from the activation record.
         self._injected_client = client
+        # kitty_run.py processes of in-flight jobs, so a release can stop one.
+        self.procs: dict[str, subprocess.Popen] = {}
         self.pending = self._read_pending()
         if self.pending:
             self._recover(self.pending)
@@ -495,6 +560,15 @@ class BridgeState:
         with self.lock:
             self.jobs[recovered.job_id] = recovered
             self.active_job_id = recovered.job_id
+        if self.config["runner"] == "kitty_run":
+            # kitty_run.py ran as a child of the old service and is gone with it; there is no marker to look for.
+            self._finish(
+                recovered,
+                "lost",
+                error="The bridge restarted while this command was in flight. It may still be running in the claude window; it was not re-run.",
+                error_type="recovered_after_restart",
+            )
+            return
         # A job whose Kitty instance is gone can never be observed again: release it at once
         # instead of reserving the Runner across restarts. The command is never re-sent.
         if self._injected_client is None and not (recovered.socket and Path(recovered.socket).exists()):
@@ -639,9 +713,11 @@ class BridgeState:
         # Resolve and validate the activated window before reserving or sending anything.
         client = self._client_for(activation["socket"], activation["window_id"])
         window = client.resolve_window()
-        shell_from_window(window)
+        legacy = self.config["runner"] == "legacy"
+        if legacy:
+            shell_from_window(window)
         window_id = int(window["id"])
-        if self.config["prompt_check"] and at_prompt_of(window) is False:
+        if legacy and self.config["prompt_check"] and at_prompt_of(window) is False:
             # Right after a job ends the prompt may not be redrawn yet; allow a short settle time.
             settle_deadline = time.monotonic() + 2.0
             while at_prompt_of(window) is False and time.monotonic() < settle_deadline:
@@ -661,7 +737,7 @@ class BridgeState:
                 raise BridgeError("Runner activation changed during submission; retry.", "activation_changed", 409)
             job_id = str(uuid.uuid4())
             marker = "__CLAUDE_KITTY_DONE_" + secrets.token_hex(16)
-            job = Job(job_id=job_id, marker=marker, window_id=window_id, socket=activation["socket"])
+            job = Job(job_id=job_id, marker=marker, window_id=window_id, socket=activation["socket"], cwd=str(window.get("cwd") or ""))
             # Persist only a random job ID, marker and window ID, never the command or output.
             self._write_pending(job)
             self.jobs[job_id] = job
@@ -819,8 +895,59 @@ class BridgeState:
         )
         return True
 
+    def _run_with_kitty_run(self, job: Job, command: str) -> None:
+        script = kitty_run_script(self.config)
+        if not script.is_file():
+            self._finish(job, "aborted", error="kitty_run.py was not found at " + str(script) + ". Nothing was sent.", error_type="runner_unavailable")
+            return
+        timeout = int(self.config["timeout_seconds"])
+        argv = [sys.executable, "-I", str(script), "--to", "unix:" + job.socket, "--keep-cwd", "--stdin", "-t", str(timeout)]
+        if job.cwd and os.path.isdir(job.cwd):
+            argv += ["-C", job.cwd]
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=kitty_run_environment(self.config),
+            )
+        except OSError as exc:
+            self._finish(job, "aborted", error="Could not start kitty_run.py: " + str(exc) + ". Nothing was sent.", error_type="runner_unavailable")
+            return
+        with self.lock:
+            self.procs[job.job_id] = proc
+            if job.status not in TERMINAL_STATUSES:
+                job.status = "running"
+                job.updated_at = time.time()
+        try:
+            # The command goes in through stdin, never through the process list.
+            stdout, stderr = proc.communicate(command.encode("utf-8"), timeout=2 * timeout + 60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            self._finish(job, "lost", error="kitty_run.py did not return in time and was stopped. The command may have run; it was not re-run.", error_type="runner_stopped")
+            return
+        finally:
+            with self.lock:
+                self.procs.pop(job.job_id, None)
+        outcome = interpret_kitty_run(proc.returncode, stdout, stderr, int(self.config["max_output_bytes"]))
+        self._finish(
+            job,
+            outcome["status"],
+            output=outcome["output"],
+            exit_code=outcome["exit_code"],
+            truncated=outcome["truncated"],
+            error=outcome["error"],
+            error_type=outcome["error_type"],
+        )
+
     def _watch(self, job: Job, command: str | None) -> None:
         try:
+            if self.config["runner"] == "kitty_run":
+                if command is not None:
+                    self._run_with_kitty_run(job, command)
+                return
             self._watch_inner(job, command)
         except Exception as exc:  # never leave the Runner reserved by a dead watcher thread
             self._finish(job, "lost", error="Internal watcher error: " + repr(exc)[:300], error_type="watcher_failed")
@@ -920,7 +1047,14 @@ class BridgeState:
             job = self.jobs.get(self.active_job_id) if self.active_job_id else None
         if job is None:
             return None
-        if not force and self.config["prompt_check"]:
+        if self.config["runner"] == "kitty_run":
+            # Stopping kitty_run.py frees the Runner. The command itself keeps running in the claude window;
+            # the next run is then refused as "window busy" until it ends.
+            with self.lock:
+                proc = self.procs.get(job.job_id)
+            if proc is not None:
+                proc.terminate()
+        elif not force and self.config["prompt_check"]:
             try:
                 info = self._client_for(job.socket, job.window_id).window_info(job.window_id)
             except BridgeError:
@@ -947,6 +1081,7 @@ class BridgeState:
             return {
                 "ok": True,
                 "version": VERSION,
+                "runner": self.config["runner"],
                 "configured": True,
                 "activation": activation,
                 "kitty_window_id": activation.get("window_id"),
@@ -1091,6 +1226,8 @@ def doctor(config_path: Path) -> int:
     print("Config:", config_path)
     print("Token:", token_path, "(mode 0600; do not paste into logs)")
     print("Bridge:", "http://127.0.0.1:" + str(config["port"]))
+    script = kitty_run_script(config)
+    print("Runner:", config["runner"] + (" (" + str(script) + (")" if script.is_file() else ", NOT FOUND)") if config["runner"] == "kitty_run" else ""))
     try:
         activation = read_activation(config_path.parent / "active.json")
         client = KittyClient(config, activation["socket"], activation["window_id"])

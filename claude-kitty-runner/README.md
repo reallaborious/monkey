@@ -6,18 +6,22 @@ This feature adds a Run in Kitty button to eligible shell code blocks in Claude.
 
 - The local HTTP service binds only to 127.0.0.1 and requires a random bearer token.
 - The bridge talks to Kitty only through the configured Unix socket; the browser never receives the Kitty socket or unrestricted Kitty RPC access.
-- Every run targets one configured Kitty window ID. The bridge validates that exact ID with kitten @ ls before dispatch. There is no active-window fallback and no broadcast.
+- Every run needs an activated Runner (claude-runner-on). The bridge validates the activated window ID with kitten @ ls before dispatch and talks only to that window's Kitty socket. There is no active-window fallback and no broadcast.
 - Only one job can reserve the configured shell at a time.
-- Commands are base64-encoded before being placed in a wrapper. This preserves quotes, backslashes, Unicode, multiline commands and trailing newlines without interpolating command text into shell syntax.
-- The decoded command is evaluated in the existing interactive Bash or Zsh shell. Its working directory and normal shell-state changes persist because it runs in that shell, not a new process.
-- A random per-job completion marker carries the shell exit status. The bridge polls Kitty's last_cmd_output and accepts only the marker for the current job; it does not use a guessed delay.
+- Default runner ("runner": "kitty_run"): tools/kitty_run.py, installed next to bridge.py, types each command unchanged into one dedicated bash window titled claude, which it opens on first use. That window's screen and history therefore show the real commands and nothing else. The command text reaches kitty_run.py on stdin, not through the process list. A command with several lines is typed as one bracketed paste between a { line and a } line, so bash runs it as one command in that shell and Kitty captures the output of all of it (without the braces Kitty would keep only the last line's output); one-line commands are typed exactly as given.
+- The window's shell reports each exit status to Kitty (OSC 1337 user variable) and a Kitty window watcher stores the output when that status arrives. The bridge takes the output and the exit status from the finished kitty_run.py. There is no completion marker and no polling delay.
+- The claude window keeps its shell state: a cd or an exported variable in one command is still there in the next.
+- Every command is also logged, one line each, to ~/.claude_commands.log (time, exit status, directory, command). Unlike the legacy runner, the command text is therefore kept on disk; the output is not (only the last output, in ~/.claude_commands.log.out).
+- Legacy runner ("runner": "legacy"): the previous behaviour. Commands are base64-encoded into a wrapper that is typed into the activated window itself and evaluated there; a random per-job marker carries the exit status and the bridge polls Kitty's last_cmd_output for it. Choose it in config.json to roll back without reinstalling, then restart the service.
+- kitty_run.py reports its own failures on stderr; the bridge ends the job as aborted (nothing was sent, or the claude window is busy) or lost (it may have run; it is never re-run).
 - Kitty send-text does not report whether a matched window actually accepted text. The bridge therefore treats a missing completion marker as uncertain and never retries the command.
 - A bridge restart recovers the pending marker and watches the same Kitty window. It never sends the command again. The completed result is retained until the browser acknowledges successful insertion.
 - The bridge validates every existing pending file strictly. Missing or invalid fields, invalid JSON, and unreadable files prevent startup; they never unlock the shell or permit a new command.
 - After acknowledgement, the completed job and its output are deleted from memory. The bridge keeps only the last 128 acknowledged job IDs so an immediate repeated ACK remains idempotent without retaining command output.
 - stdout and stderr are combined in terminal output. They are not represented as separate streams.
-- Commands that invoke exit or exec, crash the shell, wait for interactive input, or alter shell options in ways that stop the wrapper may leave an uncertain job. Do not retry until the Runner shell has been inspected.
-- This version supports interactive Bash and Zsh. A code block labelled sh is executed by the configured Bash/Zsh shell and should use POSIX-compatible syntax.
+- A command that waits for input or never ends keeps the claude window busy; the bridge then refuses the next command as shell_busy until it ends. With the legacy runner, commands that invoke exit or exec, crash the shell, or alter shell options in ways that stop the wrapper may leave an uncertain job. Do not retry until the Runner shell has been inspected.
+- The claude window runs bash (loading ~/.bashrc). A code block labelled sh is executed by that bash and should use POSIX-compatible syntax. The legacy runner supports interactive Bash and Zsh in the activated window.
+- A command must be valid bash syntax and must not end in a backslash or contain a history expansion such as !x; kitty_run.py refuses it before typing anything.
 - Output is limited by max_output_bytes. Kitty scrollback must also retain the command output long enough for last_cmd_output to retrieve it.
 
 ## 1. Inspect the existing Kitty configuration first
@@ -57,15 +61,17 @@ Choose one Kitty window running an interactive Bash or Zsh shell. Give it a visi
 
 Find the target window's numeric id and keep it stable while the service is running. The bridge rejects a missing or ambiguous ID and never chooses the active window instead. Re-check the ID after restarting Kitty because IDs can change between Kitty instances.
 
+With the default kitty_run runner the activated window only selects the Kitty instance (its socket) and the directory where the claude window starts; the commands run in the claude window. The legacy runner runs them in the activated window.
+
 Kitty shell integration is required for last_cmd_output. It is normally enabled by default for supported shells unless disabled in configuration. Check shell_integration and make sure no-prompt-mark or disabled is not configured. Enable only the missing feature if required. Remote control working does not by itself prove shell integration works.
 
 ## 3. Install the service
 
-From the repository's claude-kitty-runner directory:
+From the repository's claude-kitty-runner directory (it needs the whole checkout, because it also installs tools/kitty_run.py):
 
     ./install.sh
 
-The installer copies bridge.py and the instructions to ~/.local/lib/claude-kitty-runner, creates private config and token files if absent, and installs a systemd --user unit. It does not edit Kitty configuration and does not start the service before the target window has been configured.
+The installer copies bridge.py, kitty_run.py and the instructions to ~/.local/lib/claude-kitty-runner, creates private config and token files if absent, and installs a systemd --user unit. It does not edit Kitty configuration and does not start the service before the target window has been configured.
 
 Edit ~/.config/claude-kitty-runner/config.json (or the XDG config path printed by the installer):
 
@@ -80,10 +86,11 @@ Edit ~/.config/claude-kitty-runner/config.json (or the XDG config path printed b
       "poll_interval_seconds": 0.25,
       "max_command_bytes": 65536,
       "max_output_bytes": 1000000,
-      "window_shells": ["bash", "zsh"]
+      "window_shells": ["bash", "zsh"],
+      "runner": "kitty_run"
     }
 
-Use the actual socket, numeric Kitty window ID and kitten executable path. Set kitty_password_file only when a restricted Kitty password is configured. Keep the token and config private.
+Use the actual socket, numeric Kitty window ID and kitten executable path. Set kitty_password_file only when a restricted Kitty password is configured; with the kitty_run runner that password must also allow launch (ls, launch, send-text and get-text). Keep the token and config private. kitty_run_path is normally empty (the kitty_run.py next to bridge.py is used).
 
 Run the diagnostic:
 
@@ -151,4 +158,8 @@ Repository tests mock Kitty and the Claude DOM. They cannot verify the socket, c
 - Uncertain job: inspect the target shell; do not click Run again. The bridge deliberately does not retry.
 - No completion marker: verify the target runs Bash/Zsh with Kitty shell integration and prompt marking enabled. A working remote-control socket alone is insufficient.
 - Output missing or clipped: increase Kitty scrollback and/or max_output_bytes, then test with harmless output.
-- Service logs: use journalctl --user -u claude-kitty-bridge.service. The bridge suppresses request/body logs and never persists command output.
+- Service logs: use journalctl --user -u claude-kitty-bridge.service. The bridge suppresses request/body logs and never persists command output (the commands themselves are in ~/.claude_commands.log, see above).
+- Job ends as "aborted" with shell_busy: the claude window is still running something or waiting for input. Look at the window titled claude, end the program, then run again. Nothing was sent.
+- Job ends as "lost" with no_result or execution_timeout: the command may have run. Look at the claude window; it is never re-run. After a timeout its output is written to ~/.claude_commands.log.out when it ends.
+- A multi-line command ran line by line instead of as one unit: the claude window's bash has bracketed paste switched off (set enable-bracketed-paste on in ~/.inputrc). One-line commands are not affected.
+- kitty_run.py was updated but Kitty still behaves as before: Kitty keeps the version of the watcher it first loaded; restart Kitty.

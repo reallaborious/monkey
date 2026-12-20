@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # kitty_run: type one command verbatim into a dedicated kitty window, print its output, return its exit status.
-# version: 0.1.1
-# usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-t SECONDS] 'COMMAND'
+# version: 0.2.0
+# usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-K] [-t SECONDS] [--stdin] ['COMMAND']
 # kitty:  needs a running kitty with remote control on a socket, for example
 #         kitty --listen-on unix:/run/user/1000/kitty.sock -o allow_remote_control=socket-only
 #         (kitty.conf can stay as it is; shell integration must be on, which is the default)
@@ -10,9 +10,18 @@
 #         exit status to kitty. Commands are typed in unchanged, so its screen and history show only the real commands.
 # socket: --to ADDRESS, else $KITTY_RUN_TO, else $KITTY_LISTEN_ON. Never guessed: with none of them the run is refused.
 # kitten: looked up on PATH and in the usual install directories; else set KITTY_RUN_KITTEN=/full/path/to/kitten
+#         a restricted remote-control password: KITTY_RUN_PASSWORD_FILE=/path (it must allow ls, launch, send-text, get-text)
+# lines:  a command with newlines or tabs is typed as one bracketed paste, so nothing is completed or run line by line.
+#         With newlines it goes between a "{" line and a "}" line: bash then sees one command, runs it in this shell
+#         (cd and variables persist) and kitty marks one output for all of it; without the braces kitty would keep only
+#         the output of the last line. A one-line command is typed key by key, exactly as given.
+# cwd:    -C DIR runs in DIR (default: the current directory) and cds there when the window is elsewhere; -K (--keep-cwd)
+#         never cds, so what an earlier command changed stays (DIR is then only where a new window starts)
+# stdin:  --stdin reads the command from standard input instead of the argument list (it stays out of the process list)
 # daemon: works without a tty and with a minimal environment (systemd --user): set KITTY_RUN_TO, pass -C DIR
 #         (a service starts in $HOME), and set KITTY_RUN_KITTEN if kitten is not on the service's PATH
 # log:    ~/.claude_commands.log (override: KITTY_RUN_LOG), tab separated: time, exit status, directory, command
+#         (a command with newlines or tabs is written as one JSON string, so a record stays on one line)
 #         next to it: LOG.lock (one run at a time), LOG.out (output of the last command), LOG.rc (rc file of the window)
 # exit:   the command's status; 2 setup or usage error; 3 window busy or another run holds the lock; 4 kitty gave
 #         no result although the prompt is back (the command may have run); 124 timeout
@@ -116,7 +125,8 @@ def setup(to):
     if not address and not os.environ.get("KITTY_LISTEN_ON"):
         hint = "".join(f"\n  candidate (not used): {path}" for path in sockets())
         fail("no kitty socket: pass --to ADDRESS or set KITTY_RUN_TO (example: unix:/run/user/1000/kitty.sock)" + hint)
-    PREFIX[:] = [find_kitten(), "@"] + (["--to", address] if address else [])
+    password = os.environ.get("KITTY_RUN_PASSWORD_FILE") or ""
+    PREFIX[:] = [find_kitten(), "@"] + (["--to", address] if address else []) + (["--password-file", password] if password else [])
 
 def take_lock(seconds):
     """One command at a time. Wait at most `seconds` for another run to finish."""
@@ -180,13 +190,20 @@ def lost(window):
             f"If {RC} is empty the shell hook never ran: close the claude window and run again. "
             "If it is set, kitty is not using this file as watcher: restart kitty.")
 
+def typed_form(command):
+    """The text that goes into the window: the command itself; with several lines, between { and } lines."""
+    return "{\n" + command + "\n}" if "\n" in command else command
+
 def run(window, command, timeout):
     """Type command into the window. Return (exit status or None, problem, window state); problem is "", "timeout" or a message."""
-    import time
+    import json, time
     from datetime import datetime
     before, cwd = finished_count(window), window["cwd"]
+    typed, multiline = os.fsencode(typed_form(command)), "\n" in command or "\t" in command
+    if multiline:  # one bracketed paste: the shell edits it as one unit and Enter runs it once
+        typed = b"\x1b[200~" + typed + b"\x1b[201~"
     # Ctrl+E Ctrl+U first: drop anything left on the input line
-    kitten("send-text", f"--match=id:{window['id']}", "--stdin", data=b"\x05\x15" + os.fsencode(command) + b"\r")
+    kitten("send-text", f"--match=id:{window['id']}", "--stdin", data=b"\x05\x15" + typed + b"\r")
     end, idle, status, problem = time.monotonic() + timeout, None, None, ""
     while True:
         window = find_window()
@@ -211,7 +228,8 @@ def run(window, command, timeout):
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     outcome = status if status is not None else ("timeout" if problem == "timeout" else "lost")
     with open(LOG, "a", encoding="utf-8", errors="surrogateescape", opener=private) as log:
-        log.write(f"{stamp}\t{outcome}\t{cwd}\t{command}\n")
+        shown = json.dumps(command, ensure_ascii=False) if multiline else command
+        log.write(f"{stamp}\t{outcome}\t{cwd}\t{shown}\n")
     return status, problem, window
 
 def history_risk(command):
@@ -235,17 +253,17 @@ def history_risk(command):
 def check_command(command):
     """Refuse anything that would leave the shell waiting for more input, or would not run as typed."""
     import subprocess
-    if not command.strip() or command.lstrip().startswith("#"):
+    if not any(line.strip() and not line.lstrip().startswith("#") for line in command.split("\n")):
         fail("empty command")
-    if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in command):
-        fail("one line only: no newlines, tabs or control characters")
+    if any((ord(c) < 32 and c not in "\n\t") or 127 <= ord(c) < 160 for c in command):
+        fail("no control characters except newline and tab")
     if (len(command) - len(command.rstrip("\\"))) % 2:
         fail("command ends with a backslash")
     if history_risk(command):
         fail("'!' would trigger history expansion in the window; put that text in single quotes or write \\!")
     shell = find_bash()
     try:
-        result = subprocess.run([shell, "-n", "-c", command], capture_output=True, stdin=subprocess.DEVNULL, timeout=CALL)
+        result = subprocess.run([shell, "-n", "-c", typed_form(command)], capture_output=True, stdin=subprocess.DEVNULL, timeout=CALL)
     except (OSError, subprocess.TimeoutExpired) as error:
         fail(f"syntax check could not run with {shell}: {error}")
     if result.returncode or result.stderr:
@@ -273,10 +291,16 @@ def main():
     parser = argparse.ArgumentParser(description="Run one command verbatim in a dedicated kitty window.")
     parser.add_argument("--to", metavar="ADDRESS", help="kitty socket, e.g. unix:/run/user/1000/kitty.sock (default: $KITTY_RUN_TO, then $KITTY_LISTEN_ON)")
     parser.add_argument("-C", "--cwd", metavar="DIR", help="run the command in DIR (default: the current directory)")
+    parser.add_argument("-K", "--keep-cwd", action="store_true", help="do not cd: run where the window already is (DIR is only where a new window starts)")
     parser.add_argument("-t", "--timeout", type=float, default=110, help="seconds to wait for the lock and, separately, for the command (default 110)")
-    parser.add_argument("command", help="one line of shell, quoted as a single argument")
+    parser.add_argument("--stdin", action="store_true", help="read the command from standard input instead of the argument list")
+    parser.add_argument("command", nargs="?", help="the command, quoted as a single argument; may have several lines")
     args = parser.parse_args()
-    check_command(args.command)
+    if args.stdin == (args.command is not None):
+        parser.error("give the command either as an argument or with --stdin")
+    command = args.command if not args.stdin else sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    command = command.rstrip("\n")
+    check_command(command)
     here = os.path.abspath(args.cwd or os.getcwd())
     if not os.path.isdir(here):
         fail(f"not a directory: {here}")
@@ -285,11 +309,11 @@ def main():
     window = find_window() or open_window(here)
     if not window["at_prompt"]:
         fail("window busy (a command is still running or waiting for input); nothing sent", 3)
-    if os.path.realpath(window["cwd"]) != os.path.realpath(here):
+    if not args.keep_cwd and os.path.realpath(window["cwd"]) != os.path.realpath(here):
         status, problem, window = run(window, f"cd {shlex.quote(here)}", 20)
         if status != 0:
             fail("cd failed; command not sent" if status else f"cd gave no result ({problem}); command not sent")
-    status, problem, window = run(window, args.command, args.timeout)
+    status, problem, window = run(window, command, args.timeout)
     output = window["user_vars"][OUT]
     if status is None:
         emit(kitten("get-text", f"--match=id:{window['id']}", "--extent=screen").encode("utf-8", "replace"))

@@ -6,8 +6,10 @@ import sys
 import tempfile
 import threading
 import time
+import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -59,7 +61,8 @@ class SlowFakeKitty(FakeKitty):
 class BridgeTests(unittest.TestCase):
     def config(self):
         # Start from the shipped defaults so new config keys do not break the tests.
-        return {**bridge.default_config(), "timeout_seconds": 5, "poll_interval_seconds": 0.1}
+        # These tests drive the legacy wrapper; the kitty_run runner has its own tests below.
+        return {**bridge.default_config(), "runner": "legacy", "timeout_seconds": 5, "poll_interval_seconds": 0.1}
 
     def activate(self, directory, **overrides):
         path = Path(directory) / "active.json"
@@ -403,6 +406,208 @@ class BridgeTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2)
+
+
+FAKE_KITTY_RUN = textwrap.dedent("""
+    import json, os, sys, time
+    args = sys.argv[1:]
+    command = sys.stdin.buffer.read().decode("utf-8")
+    with open(os.environ["FAKE_KITTY_RUN_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({
+            "argv": args, "command": command,
+            "kitten": os.environ.get("KITTY_RUN_KITTEN"), "password": os.environ.get("KITTY_RUN_PASSWORD_FILE"),
+        }) + "\\n")
+    word = command.split()[0] if command.split() else ""
+    if word == "echo":
+        sys.stdout.write(command.split(None, 1)[1] + "\\n")
+    elif word == "status":      # a command that itself exits with a status that is also a kitty_run failure code
+        sys.stdout.write("bye\\n")
+        sys.exit(int(command.split()[1]))
+    elif word == "cat":
+        sys.stdout.write(command)
+    elif word == "busy":
+        sys.stderr.write("kitty_run: window busy (a command is still running or waiting for input); nothing sent\\n")
+        sys.exit(3)
+    elif word == "locked":
+        sys.stderr.write("kitty_run: another kitty_run is still running (waited 5s); nothing sent\\n")
+        sys.exit(3)
+    elif word == "timeout":
+        sys.stdout.write("partial\\n")
+        sys.stderr.write("kitty_run: no completion after 5s: still running in the claude window\\n")
+        sys.exit(124)
+    elif word == "noresult":
+        sys.stderr.write("kitty_run: the prompt is back but kitty reported no result within 8s; the command may have run\\n")
+        sys.exit(4)
+    elif word == "bad":
+        sys.stderr.write("kitty_run: syntax check failed, not sent: unexpected EOF\\n")
+        sys.exit(2)
+    elif word == "slow":
+        time.sleep(30)
+""")
+
+
+class CwdKitty(FakeKitty):
+    def resolve_window(self):
+        return {"id": 77, "cmdline": ["fish"], "cwd": "/tmp"}  # the activated window's shell does not matter here
+
+
+class KittyRunTests(unittest.TestCase):
+    """The default runner: every command goes through kitty_run.py; the bridge never types a wrapper."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.dir = Path(self.directory.name)
+        self.script = self.dir / "fake_kitty_run.py"
+        self.script.write_text(FAKE_KITTY_RUN, encoding="utf-8")
+        self.calls = self.dir / "calls.jsonl"
+        patcher = mock.patch.dict(os.environ, {"FAKE_KITTY_RUN_LOG": str(self.calls)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        record = {
+            "window_id": 77,
+            "socket": "/tmp/fake-kitty.sock",
+            "shell_pid": os.getpid(),
+            "shell_start": bridge.process_start_ticks(os.getpid()),
+            "activated_at": time.time(),
+        }
+        bridge.write_json_private(self.dir / "active.json", record)
+
+    def config(self, **overrides):
+        return {**bridge.default_config(), "kitty_run_path": str(self.script), "timeout_seconds": 5, **overrides}
+
+    def state(self, **overrides):
+        self.fake = CwdKitty()
+        return bridge.BridgeState(self.config(**overrides), "t" * 64, self.dir / "pending.json", client=self.fake)
+
+    def run_job(self, state, command, expected="completed"):
+        job = state.submit(command)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            current = state.get_job(job.job_id)
+            if current and current.status == expected:
+                return current
+            time.sleep(0.02)
+        self.fail("job did not reach " + expected + ": " + repr(state.get_job(job.job_id)))
+
+    def last_call(self):
+        return json.loads(self.calls.read_text(encoding="utf-8").splitlines()[-1])
+
+    def test_default_runner_is_kitty_run(self):
+        self.assertEqual(bridge.default_config()["runner"], "kitty_run")
+        bridge.validate_runtime_config({**bridge.default_config(), "runner": "legacy"})
+        for bad in ("", "wrapper", None, 1):
+            with self.assertRaises(bridge.BridgeError):
+                bridge.validate_runtime_config({**bridge.default_config(), "runner": bad})
+        with self.assertRaises(bridge.BridgeError):
+            bridge.validate_runtime_config({**bridge.default_config(), "kitty_run_path": 5})
+
+    def test_job_completes_with_output_status_and_no_wrapper_is_typed(self):
+        state = self.state()
+        result = self.run_job(state, "echo hello world")
+        self.assertEqual(result.output, "hello world")
+        self.assertEqual(result.exit_code, 0)
+        call = self.last_call()
+        self.assertEqual(call["command"], "echo hello world")
+        self.assertNotIn("echo hello world", " ".join(call["argv"]))  # never in the process list
+        for expected in ("--to", "unix:/tmp/fake-kitty.sock", "--keep-cwd", "--stdin", "-t", "5", "-C", "/tmp"):
+            self.assertIn(expected, call["argv"])
+        self.assertEqual(self.fake.sent, [])
+        self.assertIsNone(state.active_job_id)
+        self.assertFalse((self.dir / "pending.json").exists())
+        self.assertEqual(state.health()["runner"], "kitty_run")
+
+    def test_a_command_status_equal_to_a_runner_failure_code_is_still_the_commands(self):
+        state = self.state()
+        for code in (2, 3, 4, 124):
+            result = self.run_job(state, "status " + str(code))
+            self.assertEqual((result.status, result.exit_code, result.error), ("completed", code, ""))
+            self.assertEqual(result.output, "bye")
+            state.acknowledge(result.job_id)
+
+    def test_runner_failures_end_in_a_terminal_state_and_free_the_runner(self):
+        state = self.state()
+        expected = {
+            "busy": ("aborted", "shell_busy", ""),
+            "locked": ("aborted", "runner_busy", ""),
+            "timeout": ("lost", "execution_timeout", "partial"),
+            "noresult": ("lost", "no_result", ""),
+            "bad": ("aborted", "runner_failed", ""),
+        }
+        for command, (status, error_type, output) in expected.items():
+            result = self.run_job(state, command, status)
+            self.assertEqual((result.error_type, result.output), (error_type, output), command)
+            self.assertIn("kitty_run:", result.error)
+            self.assertIsNone(result.exit_code)
+            self.assertIsNone(state.active_job_id, command)
+
+    def test_multiline_command_is_passed_unchanged(self):
+        state = self.state()
+        command = "cat <<'EOF'\n# a comment\n\tindented \"quoted\" \\ back\nEOF\n"
+        result = self.run_job(state, command)
+        self.assertEqual(self.last_call()["command"], command)
+        self.assertEqual(result.output, command[:-1])
+
+    def test_kitten_and_password_file_reach_the_runner(self):
+        state = self.state(kitten_binary=sys.executable, kitty_password_file="/tmp/pw")
+        self.run_job(state, "echo x")
+        call = self.last_call()
+        self.assertEqual(call["kitten"], shutil_which(sys.executable))
+        self.assertEqual(call["password"], "/tmp/pw")
+
+    def test_missing_script_aborts_without_sending(self):
+        state = self.state(kitty_run_path=str(self.dir / "nowhere.py"))
+        result = self.run_job(state, "echo x", "aborted")
+        self.assertEqual(result.error_type, "runner_unavailable")
+        self.assertFalse(self.calls.exists())
+        self.assertIsNone(state.active_job_id)
+
+    def test_activation_is_still_required(self):
+        state = self.state()
+        bridge.clear_activation(self.dir / "active.json")
+        with self.assertRaises(bridge.BridgeError) as caught:
+            state.submit("echo x")
+        self.assertEqual(caught.exception.error_type, "not_activated")
+        self.assertFalse(self.calls.exists())
+
+    def test_release_stops_the_runner_process_and_frees_the_runner(self):
+        state = self.state()
+        job = state.submit("slow")
+        deadline = time.monotonic() + 3
+        while job.job_id not in state.procs and time.monotonic() < deadline:
+            time.sleep(0.02)
+        proc = state.procs[job.job_id]
+        self.assertEqual(state.release(False), job.job_id)
+        self.assertEqual(state.get_job(job.job_id).status, "released")
+        self.assertIsNone(state.active_job_id)
+        proc.wait(timeout=3)
+        self.assertEqual(state.get_job(job.job_id).status, "released")
+
+    def test_restart_with_a_pending_job_releases_it_without_running_anything(self):
+        bridge.write_json_private(self.dir / "pending.json", {
+            "job_id": "00000000-0000-4000-8000-000000000003",
+            "marker": "__CLAUDE_KITTY_DONE_" + "e" * 32,
+            "window_id": 77,
+            "created_at": time.time(),
+        })
+        state = self.state()
+        job = state.get_job("00000000-0000-4000-8000-000000000003")
+        self.assertEqual((job.status, job.error_type), ("lost", "recovered_after_restart"))
+        self.assertIsNone(state.active_job_id)
+        self.assertFalse((self.dir / "pending.json").exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_interpret_handles_a_killed_runner_and_output_limits(self):
+        killed = bridge.interpret_kitty_run(-9, b"", b"", 1000)
+        self.assertEqual((killed["status"], killed["error_type"]), ("lost", "runner_stopped"))
+        big = bridge.interpret_kitty_run(0, ("я" * 1000).encode(), b"", 100)
+        self.assertEqual((big["status"], big["truncated"]), ("completed", True))
+        self.assertEqual(bridge.interpret_kitty_run(0, b"a\n\n", b"", 100)["output"], "a\n")
+
+
+def shutil_which(path):
+    import shutil
+    return shutil.which(path)
 
 
 if __name__ == "__main__":

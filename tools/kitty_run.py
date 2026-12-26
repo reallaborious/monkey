@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # kitty_run: type one command verbatim into a dedicated kitty window, print its output, return its exit status.
-# version: 0.2.0
-# usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-K] [-t SECONDS] [--stdin] ['COMMAND']
+# version: 0.3.0
+# usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-K] [-L tab|window|os-window] [-t SECONDS] [--stdin] ['COMMAND']
 # kitty:  needs a running kitty with remote control on a socket, for example
 #         kitty --listen-on unix:/run/user/1000/kitty.sock -o allow_remote_control=socket-only
 #         (kitty.conf can stay as it is; shell integration must be on, which is the default)
 #         written against kitty 0.32.2, which does not tell watchers the exit status; the shell reports it instead
-# window: one window titled "claude" running bash with an rc file (LOG.rc) that loads ~/.bashrc and then reports each
+# window: one window titled "claude" (found again by its user var, in any tab) running bash with an rc file (LOG.rc) that loads ~/.bashrc and then reports each
 #         exit status to kitty. Commands are typed in unchanged, so its screen and history show only the real commands.
 # socket: --to ADDRESS, else $KITTY_RUN_TO, else $KITTY_LISTEN_ON. Never guessed: with none of them the run is refused.
 # kitten: looked up on PATH and in the usual install directories; else set KITTY_RUN_KITTEN=/full/path/to/kitten
@@ -25,6 +25,9 @@
 #         next to it: LOG.lock (one run at a time), LOG.out (output of the last command), LOG.rc (rc file of the window)
 # exit:   the command's status; 2 setup or usage error; 3 window busy or another run holds the lock; 4 kitty gave
 #         no result although the prompt is back (the command may have run); 124 timeout
+# launch: where a missing claude window is created, -L/--launch or $KITTY_RUN_LAUNCH: "tab" (default: its own tab titled
+#         "claude", nothing else is split), "os-window" (its own OS window) or "window" (a split pane in the tab that is
+#         active at that moment, which is what 0.2.0 did). The focus stays where it was in all three.
 # kitty also loads this file as a window watcher and keeps the first version it loaded: restart kitty after replacing it.
 import os
 import sys
@@ -36,6 +39,7 @@ RC = "claude_rc"  # user var: exit status, set by the shell right before each pr
 LOG = os.path.abspath(os.environ.get("KITTY_RUN_LOG") or os.path.expanduser("~/.claude_commands.log"))
 CALL = 20  # seconds allowed for one kitten call
 STALL = 8  # seconds at an idle prompt after which a missing result counts as lost
+LAUNCH = ("tab", "window", "os-window")  # where a missing claude window is created
 PREFIX = ["kitten", "@"]  # replaced by setup()
 
 # Sourced by the window's bash instead of ~/.bashrc. The hook goes first in PROMPT_COMMAND so that $? is still the status of
@@ -269,15 +273,16 @@ def check_command(command):
     if result.returncode or result.stderr:
         fail(f"syntax check failed, not sent: {result.stderr.decode(errors='replace').strip()}")
 
-def open_window(here):
+def open_window(here, kind="tab"):
     path = LOG + ".rc"
     try:
         with open(path, "w", encoding="utf-8", opener=private) as file:
             file.write(RCFILE)
     except OSError as error:
         fail(f"cannot write {path}: {error}")
-    kitten("launch", "--type=window", "--keep-focus", "--title=claude", f"--cwd={here}", f"--var={MARK}=1",
-           f"--var={OUT}={LOG}.out", f"--watcher={os.path.abspath(__file__)}", "--", find_bash(), "--rcfile", path)
+    kitten("launch", f"--type={kind}", "--keep-focus", "--title=claude", *(["--tab-title=claude"] if kind == "tab" else []),
+           f"--cwd={here}", f"--var={MARK}=1", f"--var={OUT}={LOG}.out", f"--watcher={os.path.abspath(__file__)}",
+           "--", find_bash(), "--rcfile", path)
     def ready(state):
         return state["at_prompt"] and RC in state["user_vars"]
     window = wait(ready, 20)
@@ -293,11 +298,15 @@ def main():
     parser.add_argument("-C", "--cwd", metavar="DIR", help="run the command in DIR (default: the current directory)")
     parser.add_argument("-K", "--keep-cwd", action="store_true", help="do not cd: run where the window already is (DIR is only where a new window starts)")
     parser.add_argument("-t", "--timeout", type=float, default=110, help="seconds to wait for the lock and, separately, for the command (default 110)")
+    parser.add_argument("-L", "--launch", choices=LAUNCH, default=os.environ.get("KITTY_RUN_LAUNCH") or "tab",
+                        help='where to create the claude window when there is none (default: $KITTY_RUN_LAUNCH, else "tab")')
     parser.add_argument("--stdin", action="store_true", help="read the command from standard input instead of the argument list")
     parser.add_argument("command", nargs="?", help="the command, quoted as a single argument; may have several lines")
     args = parser.parse_args()
     if args.stdin == (args.command is not None):
         parser.error("give the command either as an argument or with --stdin")
+    if args.launch not in LAUNCH:
+        parser.error(f"KITTY_RUN_LAUNCH must be one of: {', '.join(LAUNCH)} (got {args.launch!r})")
     command = args.command if not args.stdin else sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
     command = command.rstrip("\n")
     check_command(command)
@@ -306,7 +315,7 @@ def main():
         fail(f"not a directory: {here}")
     setup(args.to)
     lock = take_lock(args.timeout)
-    window = find_window() or open_window(here)
+    window = find_window() or open_window(here, args.launch)
     if not window["at_prompt"]:
         fail("window busy (a command is still running or waiting for input); nothing sent", 3)
     if not args.keep_cwd and os.path.realpath(window["cwd"]) != os.path.realpath(here):

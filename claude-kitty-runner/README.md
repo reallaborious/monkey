@@ -8,7 +8,7 @@ This feature adds a Run in Kitty button to eligible shell code blocks in Claude.
 - The bridge talks to Kitty only through the configured Unix socket; the browser never receives the Kitty socket or unrestricted Kitty RPC access.
 - Every run needs an activated Runner (claude-runner-on). The bridge validates the activated window ID with kitten @ ls before dispatch and talks only to that window's Kitty socket. There is no active-window fallback and no broadcast.
 - Only one job can reserve the configured shell at a time.
-- Default runner ("runner": "kitty_run"): tools/kitty_run.py, installed next to bridge.py, types each command unchanged into one dedicated bash window titled claude, which it opens on first use. That window's screen and history therefore show the real commands and nothing else. The command text reaches kitty_run.py on stdin, not through the process list. A command with several lines is typed as one bracketed paste between a { line and a } line, so bash runs it as one command in that shell and Kitty captures the output of all of it (without the braces Kitty would keep only the last line's output); one-line commands are typed exactly as given.
+- Default runner ("runner": "kitty_run"): tools/kitty_run.py, installed next to bridge.py, types each command unchanged into one dedicated bash window titled claude, which it opens on first use in its own tab ("kitty_run_launch": "tab", the default; "os-window" gives it an OS window of its own, "window" splits the tab that is active at that moment). Focus stays where it was. That window's screen and history therefore show the real commands and nothing else. The command text reaches kitty_run.py on stdin, not through the process list. A command with several lines is typed as one bracketed paste between a { line and a } line, so bash runs it as one command in that shell and Kitty captures the output of all of it (without the braces Kitty would keep only the last line's output); one-line commands are typed exactly as given.
 - The window's shell reports each exit status to Kitty (OSC 1337 user variable) and a Kitty window watcher stores the output when that status arrives. The bridge takes the output and the exit status from the finished kitty_run.py. There is no completion marker and no polling delay.
 - The claude window keeps its shell state: a cd or an exported variable in one command is still there in the next.
 - Every command is also logged, one line each, to ~/.claude_commands.log (time, exit status, directory, command). Unlike the legacy runner, the command text is therefore kept on disk; the output is not (only the last output, in ~/.claude_commands.log.out).
@@ -87,10 +87,11 @@ Edit ~/.config/claude-kitty-runner/config.json (or the XDG config path printed b
       "max_command_bytes": 65536,
       "max_output_bytes": 1000000,
       "window_shells": ["bash", "zsh"],
-      "runner": "kitty_run"
+      "runner": "kitty_run",
+      "kitty_run_launch": "tab"
     }
 
-Use the actual socket, numeric Kitty window ID and kitten executable path. Set kitty_password_file only when a restricted Kitty password is configured; with the kitty_run runner that password must also allow launch (ls, launch, send-text and get-text). Keep the token and config private. kitty_run_path is normally empty (the kitty_run.py next to bridge.py is used).
+Use the actual socket, numeric Kitty window ID and kitten executable path. Set kitty_password_file only when a restricted Kitty password is configured; with the kitty_run runner that password must also allow launch (ls, launch, send-text and get-text). Keep the token and config private. The claude window is looked up by its marker in every tab, so changing kitty_run_launch affects only a window that has to be created: close the existing claude window to make the next command create it again. kitty_run_path is normally empty (the kitty_run.py next to bridge.py is used).
 
 Run the diagnostic:
 

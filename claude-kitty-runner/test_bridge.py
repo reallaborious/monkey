@@ -416,6 +416,7 @@ FAKE_KITTY_RUN = textwrap.dedent("""
         log.write(json.dumps({
             "argv": args, "command": command,
             "kitten": os.environ.get("KITTY_RUN_KITTEN"), "password": os.environ.get("KITTY_RUN_PASSWORD_FILE"),
+            "launch": os.environ.get("KITTY_RUN_LAUNCH"),
         }) + "\\n")
     word = command.split()[0] if command.split() else ""
     if word == "echo":
@@ -554,6 +555,15 @@ class KittyRunTests(unittest.TestCase):
         call = self.last_call()
         self.assertEqual(call["kitten"], shutil_which(sys.executable))
         self.assertEqual(call["password"], "/tmp/pw")
+
+    def test_the_claude_window_is_a_tab_unless_configured_otherwise(self):
+        self.run_job(self.state(), "echo x")
+        self.assertEqual(self.last_call()["launch"], "tab")
+        self.run_job(self.state(kitty_run_launch="os-window"), "echo y")
+        self.assertEqual(self.last_call()["launch"], "os-window")
+        with self.assertRaises(bridge.BridgeError):
+            bridge.validate_runtime_config({**bridge.default_config(), "kitty_run_launch": "floating"})
+        self.assertEqual(bridge.default_config()["kitty_run_launch"], "tab")
 
     def test_missing_script_aborts_without_sending(self):
         state = self.state(kitty_run_path=str(self.dir / "nowhere.py"))

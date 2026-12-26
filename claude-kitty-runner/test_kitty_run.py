@@ -110,6 +110,62 @@ class RunTests(unittest.TestCase):
         self.assertEqual(kitty_run.typed_form("a\nb"), "{\na\nb\n}")
 
 
+class LaunchTests(unittest.TestCase):
+    def launched(self, kind=None):
+        calls = []
+        window = {"at_prompt": True, "user_vars": {kitty_run.RC: "0"}, "id": 3, "cwd": "/tmp"}
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(kitty_run, "LOG", os.path.join(directory, "log")), \
+                mock.patch.object(kitty_run, "kitten", lambda *args, **kw: calls.append(args) or ""), \
+                mock.patch.object(kitty_run, "wait", lambda ready, seconds: window), \
+                mock.patch.object(kitty_run, "find_bash", lambda: "/bin/bash"):
+            kitty_run.open_window("/tmp", *([kind] if kind else []))
+        return [call for call in calls if call[0] == "launch"][0]
+
+    def test_a_missing_window_is_created_in_its_own_tab_by_default(self):
+        args = self.launched()
+        self.assertIn("--type=tab", args)
+        self.assertIn("--tab-title=claude", args)
+        self.assertIn("--keep-focus", args)
+        self.assertNotIn("--type=window", args)
+
+    def test_window_and_os_window_are_still_available(self):
+        for kind in ("window", "os-window"):
+            args = self.launched(kind)
+            self.assertIn("--type=" + kind, args)
+            self.assertFalse([a for a in args if a.startswith("--tab-title")])
+
+    def chosen(self, argv, env):
+        """The window type main() passes to open_window for this command line and environment."""
+        def stop(here, kind):
+            raise SystemExit(kind)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", ["kitty_run.py"] + argv), \
+                mock.patch.object(kitty_run, "check_command", lambda command: None), \
+                mock.patch.object(kitty_run, "setup", lambda to: None), \
+                mock.patch.object(kitty_run, "take_lock", lambda seconds: None), \
+                mock.patch.object(kitty_run, "find_window", lambda: None), \
+                mock.patch.object(kitty_run, "open_window", stop):
+            with self.assertRaises(SystemExit) as caught:
+                kitty_run.main()
+        return caught.exception.code
+
+    def test_the_environment_and_the_option_choose_the_type(self):
+        self.assertEqual(self.chosen(["x"], {"KITTY_RUN_LAUNCH": "os-window"}), "os-window")
+        self.assertEqual(self.chosen(["-L", "window", "x"], {}), "window")
+        self.assertEqual(self.chosen(["-L", "window", "x"], {"KITTY_RUN_LAUNCH": "os-window"}), "window")
+        self.assertEqual(self.chosen(["x"], {}), "tab")
+
+    def test_a_bad_value_from_the_environment_is_refused(self):
+        raw = io.BytesIO()
+        errors = io.TextIOWrapper(raw, encoding="utf-8", write_through=True)
+        with mock.patch.dict(os.environ, {"KITTY_RUN_LAUNCH": "floating"}), mock.patch.object(sys, "argv", ["kitty_run.py", "x"]), \
+                contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as stop:
+                kitty_run.main()
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("KITTY_RUN_LAUNCH must be one of", raw.getvalue().decode())
+
+
 class SetupAndArgumentTests(unittest.TestCase):
     def test_password_file_is_passed_to_kitten(self):
         with mock.patch.dict(os.environ, {"KITTY_RUN_PASSWORD_FILE": "/tmp/pw", "KITTY_RUN_KITTEN": sys.executable}):

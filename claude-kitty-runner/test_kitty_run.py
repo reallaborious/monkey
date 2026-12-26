@@ -111,33 +111,59 @@ class RunTests(unittest.TestCase):
 
 
 class LaunchTests(unittest.TestCase):
-    def launched(self, kind=None):
-        calls = []
+    def calls(self, kind=None, beside=None, layout="fat", env=None):
+        """Every kitten call open_window makes, with one tab holding windows 7 and 8."""
+        made = []
         window = {"at_prompt": True, "user_vars": {kitty_run.RC: "0"}, "id": 3, "cwd": "/tmp"}
+        listing = json.dumps([{"is_focused": True, "tabs": [
+            {"is_active": True, "layout": layout, "windows": [{"id": 7}, {"id": 8}]}]}])
+
+        def kitten(*args, **kw):
+            made.append(args)
+            return listing if args[0] == "ls" else ""
         with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(os.environ, env or {}, clear=True), \
                 mock.patch.object(kitty_run, "LOG", os.path.join(directory, "log")), \
-                mock.patch.object(kitty_run, "kitten", lambda *args, **kw: calls.append(args) or ""), \
+                mock.patch.object(kitty_run, "kitten", kitten), \
                 mock.patch.object(kitty_run, "wait", lambda ready, seconds: window), \
                 mock.patch.object(kitty_run, "find_bash", lambda: "/bin/bash"):
-            kitty_run.open_window("/tmp", *([kind] if kind else []))
-        return [call for call in calls if call[0] == "launch"][0]
+            kitty_run.open_window("/tmp", *([kind, beside] if kind else []))
+        return made
 
-    def test_a_missing_window_is_created_in_its_own_tab_by_default(self):
-        args = self.launched()
-        self.assertIn("--type=tab", args)
-        self.assertIn("--tab-title=claude", args)
-        self.assertIn("--keep-focus", args)
-        self.assertNotIn("--type=window", args)
+    def launched(self, *args, **kwargs):
+        return [call for call in self.calls(*args, **kwargs) if call[0] == "launch"][0]
 
-    def test_window_and_os_window_are_still_available(self):
-        for kind in ("window", "os-window"):
-            args = self.launched(kind)
-            self.assertIn("--type=" + kind, args)
-            self.assertFalse([a for a in args if a.startswith("--tab-title")])
+    def test_the_default_is_a_vertical_split_in_the_tab_of_the_given_window(self):
+        made = self.calls("vsplit", 8)
+        self.assertEqual([call[0] for call in made], ["ls", "goto-layout", "launch"])
+        self.assertEqual(made[1], ("goto-layout", "--match=window_id:8", "splits"))
+        for wanted in ("--type=window", "--location=vsplit", "--match=window_id:8", "--keep-focus"):
+            self.assertIn(wanted, made[2])
+        self.assertIn("--location=vsplit", self.launched())
+
+    def test_a_tab_already_in_the_splits_layout_keeps_it(self):
+        self.assertNotIn("goto-layout", [call[0] for call in self.calls("vsplit", 8, layout="splits")])
+
+    def test_without_beside_the_own_window_then_the_active_tab_is_used(self):
+        self.assertIn("--match=window_id:8", self.launched(env={"KITTY_WINDOW_ID": "8"}))
+        self.assertIn("--match=window_id:7", self.launched())
+        self.assertIn("--match=window_id:7", self.launched(env={"KITTY_WINDOW_ID": "99"}))
+
+    def test_a_beside_window_that_is_gone_stops_before_anything_is_created(self):
+        with contextlib.redirect_stderr(io.TextIOWrapper(io.BytesIO())), self.assertRaises(SystemExit) as stop:
+            self.calls("vsplit", 99)
+        self.assertEqual(stop.exception.code, 2)
+
+    def test_tab_window_and_os_window_are_still_available(self):
+        for kind in ("tab", "window", "os-window"):
+            made = self.calls(kind)
+            self.assertEqual([call[0] for call in made], ["launch"])
+            self.assertIn("--type=" + kind, made[0])
+            self.assertEqual("--tab-title=claude" in made[0], kind == "tab")
 
     def chosen(self, argv, env):
         """The window type main() passes to open_window for this command line and environment."""
-        def stop(here, kind):
+        def stop(here, kind, beside):
             raise SystemExit(kind)
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", ["kitty_run.py"] + argv), \
                 mock.patch.object(kitty_run, "check_command", lambda command: None), \
@@ -153,7 +179,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(self.chosen(["x"], {"KITTY_RUN_LAUNCH": "os-window"}), "os-window")
         self.assertEqual(self.chosen(["-L", "window", "x"], {}), "window")
         self.assertEqual(self.chosen(["-L", "window", "x"], {"KITTY_RUN_LAUNCH": "os-window"}), "window")
-        self.assertEqual(self.chosen(["x"], {}), "tab")
+        self.assertEqual(self.chosen(["x"], {}), "vsplit")
 
     def test_a_bad_value_from_the_environment_is_refused(self):
         raw = io.BytesIO()

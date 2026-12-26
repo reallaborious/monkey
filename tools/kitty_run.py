@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # kitty_run: type one command verbatim into a dedicated kitty window, print its output, return its exit status.
-# version: 0.3.0
-# usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-K] [-L tab|window|os-window] [-t SECONDS] [--stdin] ['COMMAND']
+# version: 0.3.1
+# usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-K] [-L vsplit|tab|window|os-window] [--beside ID] [-t SECONDS] [--stdin] ['COMMAND']
 # kitty:  needs a running kitty with remote control on a socket, for example
 #         kitty --listen-on unix:/run/user/1000/kitty.sock -o allow_remote_control=socket-only
 #         (kitty.conf can stay as it is; shell integration must be on, which is the default)
@@ -10,7 +10,7 @@
 #         exit status to kitty. Commands are typed in unchanged, so its screen and history show only the real commands.
 # socket: --to ADDRESS, else $KITTY_RUN_TO, else $KITTY_LISTEN_ON. Never guessed: with none of them the run is refused.
 # kitten: looked up on PATH and in the usual install directories; else set KITTY_RUN_KITTEN=/full/path/to/kitten
-#         a restricted remote-control password: KITTY_RUN_PASSWORD_FILE=/path (it must allow ls, launch, send-text, get-text)
+#         a restricted remote-control password: KITTY_RUN_PASSWORD_FILE=/path (it must allow ls, goto-layout, launch, send-text, get-text)
 # lines:  a command with newlines or tabs is typed as one bracketed paste, so nothing is completed or run line by line.
 #         With newlines it goes between a "{" line and a "}" line: bash then sees one command, runs it in this shell
 #         (cd and variables persist) and kitty marks one output for all of it; without the braces kitty would keep only
@@ -25,9 +25,12 @@
 #         next to it: LOG.lock (one run at a time), LOG.out (output of the last command), LOG.rc (rc file of the window)
 # exit:   the command's status; 2 setup or usage error; 3 window busy or another run holds the lock; 4 kitty gave
 #         no result although the prompt is back (the command may have run); 124 timeout
-# launch: where a missing claude window is created, -L/--launch or $KITTY_RUN_LAUNCH: "tab" (default: its own tab titled
-#         "claude", nothing else is split), "os-window" (its own OS window) or "window" (a split pane in the tab that is
-#         active at that moment, which is what 0.2.0 did). The focus stays where it was in all three.
+# launch: where a missing claude window is created, -L/--launch or $KITTY_RUN_LAUNCH:
+#         "vsplit" (default): side by side with your window, vertical divider, in the tab of window --beside ID ($KITTY_RUN_BESIDE),
+#         else of the window kitty_run runs in ($KITTY_WINDOW_ID), else of the active window; that tab is switched to kitty's
+#         "splits" layout, the only one that takes a split direction
+#         "tab" (its own tab titled "claude"), "os-window" (its own OS window), "window" (a pane in the active tab, placed by
+#         that tab's layout). The focus stays where it was in all four. An existing claude window is reused wherever it is.
 # kitty also loads this file as a window watcher and keeps the first version it loaded: restart kitty after replacing it.
 import os
 import sys
@@ -39,7 +42,7 @@ RC = "claude_rc"  # user var: exit status, set by the shell right before each pr
 LOG = os.path.abspath(os.environ.get("KITTY_RUN_LOG") or os.path.expanduser("~/.claude_commands.log"))
 CALL = 20  # seconds allowed for one kitten call
 STALL = 8  # seconds at an idle prompt after which a missing result counts as lost
-LAUNCH = ("tab", "window", "os-window")  # where a missing claude window is created
+LAUNCH = ("vsplit", "tab", "window", "os-window")  # where a missing claude window is created
 PREFIX = ["kitten", "@"]  # replaced by setup()
 
 # Sourced by the window's bash instead of ~/.bashrc. The hook goes first in PROMPT_COMMAND so that $? is still the status of
@@ -273,14 +276,42 @@ def check_command(command):
     if result.returncode or result.stderr:
         fail(f"syntax check failed, not sent: {result.stderr.decode(errors='replace').strip()}")
 
-def open_window(here, kind="tab"):
+def tab_next_to(beside):
+    """(window id, layout) of the tab a vsplit goes into: the tab of window `beside`, else of this process's window,
+    else the active tab. The id is one of that tab's windows, for kitten's --match=window_id:ID."""
+    import json
+    os_windows = json.loads(kitten("ls") or "[]")
+    tabs = [tab for os_window in os_windows for tab in os_window["tabs"]]
+    own = os.environ.get("KITTY_WINDOW_ID", "")
+    for wanted in (beside, int(own) if own.isdigit() else None):
+        for tab in tabs:
+            if wanted is not None and any(window["id"] == wanted for window in tab["windows"]):
+                return wanted, tab.get("layout")
+        if beside is not None:
+            fail(f"window {beside} is not open; nothing sent")
+    for key in ("is_focused", "last_focused", None):
+        for os_window in os_windows:
+            if key is None or os_window.get(key):
+                for tab in os_window["tabs"]:
+                    if tab.get("is_active") and tab["windows"]:
+                        return tab["windows"][0]["id"], tab.get("layout")
+    fail("no active kitty tab to split; nothing sent")
+
+def open_window(here, kind="vsplit", beside=None):
     path = LOG + ".rc"
     try:
         with open(path, "w", encoding="utf-8", opener=private) as file:
             file.write(RCFILE)
     except OSError as error:
         fail(f"cannot write {path}: {error}")
-    kitten("launch", f"--type={kind}", "--keep-focus", "--title=claude", *(["--tab-title=claude"] if kind == "tab" else []),
+    if kind == "vsplit":
+        target, layout = tab_next_to(beside)
+        if layout != "splits":
+            kitten("goto-layout", f"--match=window_id:{target}", "splits")
+        placement = ["--type=window", "--location=vsplit", f"--match=window_id:{target}"]
+    else:
+        placement = [f"--type={kind}", *(["--tab-title=claude"] if kind == "tab" else [])]
+    kitten("launch", *placement, "--keep-focus", "--title=claude",
            f"--cwd={here}", f"--var={MARK}=1", f"--var={OUT}={LOG}.out", f"--watcher={os.path.abspath(__file__)}",
            "--", find_bash(), "--rcfile", path)
     def ready(state):
@@ -298,8 +329,10 @@ def main():
     parser.add_argument("-C", "--cwd", metavar="DIR", help="run the command in DIR (default: the current directory)")
     parser.add_argument("-K", "--keep-cwd", action="store_true", help="do not cd: run where the window already is (DIR is only where a new window starts)")
     parser.add_argument("-t", "--timeout", type=float, default=110, help="seconds to wait for the lock and, separately, for the command (default 110)")
-    parser.add_argument("-L", "--launch", choices=LAUNCH, default=os.environ.get("KITTY_RUN_LAUNCH") or "tab",
-                        help='where to create the claude window when there is none (default: $KITTY_RUN_LAUNCH, else "tab")')
+    parser.add_argument("-L", "--launch", choices=LAUNCH, default=os.environ.get("KITTY_RUN_LAUNCH") or "vsplit",
+                        help='where to create the claude window when there is none (default: $KITTY_RUN_LAUNCH, else "vsplit")')
+    parser.add_argument("--beside", metavar="ID", type=int, default=os.environ.get("KITTY_RUN_BESIDE") or None,
+                        help="vsplit: kitty window to open the claude window next to (default: $KITTY_RUN_BESIDE)")
     parser.add_argument("--stdin", action="store_true", help="read the command from standard input instead of the argument list")
     parser.add_argument("command", nargs="?", help="the command, quoted as a single argument; may have several lines")
     args = parser.parse_args()
@@ -315,7 +348,7 @@ def main():
         fail(f"not a directory: {here}")
     setup(args.to)
     lock = take_lock(args.timeout)
-    window = find_window() or open_window(here, args.launch)
+    window = find_window() or open_window(here, args.launch, args.beside)
     if not window["at_prompt"]:
         fail("window busy (a command is still running or waiting for input); nothing sent", 3)
     if not args.keep_cwd and os.path.realpath(window["cwd"]) != os.path.realpath(here):

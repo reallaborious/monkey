@@ -31,7 +31,7 @@ DEFAULT_CONFIG = APP_DIR / "config.json"
 DEFAULT_TOKEN = APP_DIR / "token"
 DEFAULT_PENDING = APP_DIR / "pending.json"
 DEFAULT_ACTIVE = APP_DIR / "active.json"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 MAX_ACKNOWLEDGED_JOB_IDS = 128
 MAX_RETAINED_RESULTS = 64
 # A job in one of these states no longer reserves the Runner.
@@ -101,9 +101,10 @@ def default_config() -> dict[str, Any]:
         "runner": "kitty_run",
         # Empty: kitty_run.py next to bridge.py (installed), else tools/kitty_run.py of the repository checkout.
         "kitty_run_path": "",
-        # Where kitty_run.py creates its "claude" window when there is none: "tab" (its own tab), "os-window"
-        # (its own OS window) or "window" (a split pane in whichever tab is active).
-        "kitty_run_launch": "tab",
+        # Where kitty_run.py creates its "claude" window when there is none: "vsplit" (side by side with the activated
+        # window, vertical divider; switches that tab to kitty's splits layout), "tab" (its own tab), "os-window"
+        # (its own OS window) or "window" (a pane in the active tab, placed by that tab's layout).
+        "kitty_run_launch": "vsplit",
         # Refuse new commands while a program runs in the Runner window, and release a job
         # automatically when the shell is back at its prompt without the completion marker.
         # Needs Kitty shell integration (the at_prompt field of `kitten @ ls`).
@@ -187,8 +188,8 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
         raise BridgeError("runner must be one of: " + ", ".join(sorted(RUNNERS)) + ".", "configuration", 500)
     if not isinstance(config.get("kitty_run_path"), str):
         raise BridgeError("kitty_run_path must be a string.", "configuration", 500)
-    if config.get("kitty_run_launch") not in ("tab", "window", "os-window"):
-        raise BridgeError("kitty_run_launch must be one of: tab, window, os-window.", "configuration", 500)
+    if config.get("kitty_run_launch") not in ("vsplit", "tab", "window", "os-window"):
+        raise BridgeError("kitty_run_launch must be one of: vsplit, tab, window, os-window.", "configuration", 500)
     password_file = str(config.get("kitty_password_file") or "")
     if password_file:
         try:
@@ -390,7 +391,7 @@ def kitty_run_environment(config: dict[str, Any]) -> dict[str, str]:
     kitten = shutil.which(str(config.get("kitten_binary") or "kitten"))
     if kitten:
         env["KITTY_RUN_KITTEN"] = kitten
-    env["KITTY_RUN_LAUNCH"] = str(config.get("kitty_run_launch") or "tab")
+    env["KITTY_RUN_LAUNCH"] = str(config.get("kitty_run_launch") or "vsplit")
     password_file = str(config.get("kitty_password_file") or "")
     if password_file:
         env["KITTY_RUN_PASSWORD_FILE"] = password_file
@@ -910,13 +911,15 @@ class BridgeState:
         argv = [sys.executable, "-I", str(script), "--to", "unix:" + job.socket, "--keep-cwd", "--stdin", "-t", str(timeout)]
         if job.cwd and os.path.isdir(job.cwd):
             argv += ["-C", job.cwd]
+        env = kitty_run_environment(self.config)
+        env["KITTY_RUN_BESIDE"] = str(job.window_id)
         try:
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=kitty_run_environment(self.config),
+                env=env,
             )
         except OSError as exc:
             self._finish(job, "aborted", error="Could not start kitty_run.py: " + str(exc) + ". Nothing was sent.", error_type="runner_unavailable")

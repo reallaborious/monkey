@@ -4,14 +4,12 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import hmac
 import json
 import math
 import os
 import re
 import secrets
-import shlex
 import shutil
 import subprocess
 import sys
@@ -31,12 +29,11 @@ DEFAULT_CONFIG = APP_DIR / "config.json"
 DEFAULT_TOKEN = APP_DIR / "token"
 DEFAULT_PENDING = APP_DIR / "pending.json"
 DEFAULT_ACTIVE = APP_DIR / "active.json"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 MAX_ACKNOWLEDGED_JOB_IDS = 128
 MAX_RETAINED_RESULTS = 64
 # A job in one of these states no longer reserves the Runner.
 TERMINAL_STATUSES = frozenset({"completed", "aborted", "lost", "released"})
-RUNNERS = frozenset({"kitty_run", "legacy"})
 
 SHELL_SNIPPET = """# >>> claude-kitty-runner >>>
 # The bridge runs commands only in the Kitty window where claude-runner-on was run.
@@ -66,7 +63,7 @@ class Job:
     output_truncated: bool = False
     error: str = ""
     error_type: str = ""
-    cwd: str = ""
+    shell_pid: int = 0
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -91,27 +88,10 @@ def default_config() -> dict[str, Any]:
         "kitty_password_file": "",
         "kitten_binary": "kitten",
         "timeout_seconds": 300,
-        "poll_interval_seconds": 0.25,
         "max_command_bytes": 65536,
         "max_output_bytes": 1000000,
-        "window_shells": ["bash", "zsh"],
-        # How a command reaches the shell. "kitty_run": kitty_run.py types it verbatim into a dedicated "claude"
-        # window, so that window's history shows the real command. "legacy": the previous base64/eval wrapper typed
-        # into the activated window itself (set this to roll back without reinstalling).
-        "runner": "kitty_run",
         # Empty: kitty_run.py next to bridge.py (installed), else tools/kitty_run.py of the repository checkout.
         "kitty_run_path": "",
-        # Where kitty_run.py creates its "claude" window when there is none: "vsplit" (side by side with the activated
-        # window, vertical divider; switches that tab to kitty's splits layout), "tab" (its own tab), "os-window"
-        # (its own OS window) or "window" (a pane in the active tab, placed by that tab's layout).
-        "kitty_run_launch": "vsplit",
-        # Refuse new commands while a program runs in the Runner window, and release a job
-        # automatically when the shell is back at its prompt without the completion marker.
-        # Needs Kitty shell integration (the at_prompt field of `kitten @ ls`).
-        "prompt_check": True,
-        "idle_confirm_seconds": 1.5,
-        "start_grace_seconds": 5,
-        "target_lost_seconds": 20,
         "result_ttl_seconds": 900,
     }
 
@@ -173,23 +153,11 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
         value = config.get(key)
         if type(value) is not int or not minimum <= value <= maximum:
             raise BridgeError(key + " must be an integer from " + str(minimum) + " to " + str(maximum) + ".", "configuration", 500)
-    for key, minimum, maximum in (
-        ("idle_confirm_seconds", 0.5, 30),
-        ("start_grace_seconds", 1, 60),
-        ("target_lost_seconds", 5, 600),
-        ("result_ttl_seconds", 60, 86400),
-    ):
-        value = config.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
-            raise BridgeError(key + " must be a number from " + str(minimum) + " to " + str(maximum) + ".", "configuration", 500)
-    if not isinstance(config.get("prompt_check"), bool):
-        raise BridgeError("prompt_check must be true or false.", "configuration", 500)
-    if config.get("runner") not in RUNNERS:
-        raise BridgeError("runner must be one of: " + ", ".join(sorted(RUNNERS)) + ".", "configuration", 500)
+    ttl = config.get("result_ttl_seconds")
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 60 <= ttl <= 86400:
+        raise BridgeError("result_ttl_seconds must be a number from 60 to 86400.", "configuration", 500)
     if not isinstance(config.get("kitty_run_path"), str):
         raise BridgeError("kitty_run_path must be a string.", "configuration", 500)
-    if config.get("kitty_run_launch") not in ("vsplit", "tab", "window", "os-window"):
-        raise BridgeError("kitty_run_launch must be one of: vsplit, tab, window, os-window.", "configuration", 500)
     password_file = str(config.get("kitty_password_file") or "")
     if password_file:
         try:
@@ -216,85 +184,6 @@ def flatten_windows(listing: Any) -> list[dict[str, Any]]:
     return windows
 
 
-def shell_from_window(window: dict[str, Any]) -> str:
-    command_line = window.get("cmdline", [])
-    if isinstance(command_line, str):
-        try:
-            command_line = shlex.split(command_line)
-        except ValueError:
-            command_line = command_line.split()
-    if not isinstance(command_line, list) or not command_line:
-        raise BridgeError("Could not identify the target window's shell from Kitty ls.", "target_shell", 409)
-    shell_candidates = [Path(str(part)).name for part in command_line]
-    shell = next((candidate for candidate in shell_candidates if candidate in {"bash", "zsh"}), shell_candidates[0])
-    if shell not in {"bash", "zsh"}:
-        raise BridgeError(
-            "The configured Claude Runner window must run an interactive bash or zsh shell; found: " + shell,
-            "unsupported_shell",
-            409,
-        )
-    return shell
-
-
-def at_prompt_of(window: dict[str, Any] | None) -> bool | None:
-    """True/False when Kitty reports whether the shell sits at a prompt, None when it does not."""
-    if not isinstance(window, dict):
-        return None
-    value = window.get("at_prompt")
-    return value if isinstance(value, bool) else None
-
-
-def build_shell_wrapper(command: str, marker: str) -> str:
-    encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
-    prefix = "__claude_kitty_" + secrets.token_hex(8)
-    errexit_var = prefix + "_errexit"
-    status_var = prefix + "_status"
-    # The payload is base64, so shell quoting is independent of the command's quotes,
-    # backslashes, newlines, Unicode, substitutions, and other shell metacharacters.
-    # eval executes in the existing interactive shell, preserving cwd and environment changes.
-    payload_var = prefix + "_payload"
-    return (
-        "printf '\\n" + start_marker_for(marker) + "\\n'; "
-        + errexit_var + "=0; "
-        + "case $- in *e*) " + errexit_var + "=1; set +e;; esac; "
-        + payload_var + "=\"$(printf '%s' '" + encoded + "' | base64 -d; printf x)\"; "
-        + payload_var + "=${" + payload_var + "%x}; "
-        + "eval \"$" + payload_var + "\"; "
-        + status_var + "=$?; "
-        + "if [ \"$" + errexit_var + "\" = 1 ]; then set -e; fi; "
-        + "printf '\\n" + marker + ":%s\\n' \"$" + status_var + "\"; "
-        + "unset " + errexit_var + " " + status_var + " " + payload_var + "\n"
-    )
-
-
-def start_marker_for(marker: str) -> str:
-    return marker.replace("_DONE_", "_START_", 1)
-
-
-def parse_completion(terminal_text: str, marker: str, require_start: bool = False) -> tuple[str, int] | None:
-    end = re.search(r"(?m)^" + re.escape(marker) + r":(-?\d+)\r?$", terminal_text)
-    if not end:
-        return None
-    head = terminal_text[:end.start()]
-    # Keep only what this job printed. Scrollback returned by last_cmd_output can include
-    # earlier commands when shell prompt marks are missing, so cut at this job's start marker.
-    starts = list(re.finditer(r"(?m)^" + re.escape(start_marker_for(marker)) + r"\r?$", head))
-    if starts:
-        output = head[starts[-1].end():]
-        if output.startswith("\n"):
-            output = output[1:]
-    elif require_start:
-        return None
-    else:
-        output = head
-    # The wrapper emits one separator newline immediately before the end marker.
-    if output.endswith("\n"):
-        output = output[:-1]
-    if output.endswith("\r"):
-        output = output[:-1]
-    return output, int(end.group(1))
-
-
 def limit_output(output: str, max_bytes: int) -> tuple[str, bool]:
     encoded = output.encode("utf-8")
     if len(encoded) <= max_bytes:
@@ -314,6 +203,13 @@ def process_start_ticks(pid: int) -> str | None:
     if len(tail) < 20 or tail[0] == "Z":
         return None
     return tail[19]
+
+
+def shell_name(pid: int) -> str:
+    try:
+        return Path("/proc/" + str(pid) + "/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
 
 
 def valid_socket_path(value: Any) -> bool:
@@ -391,7 +287,6 @@ def kitty_run_environment(config: dict[str, Any]) -> dict[str, str]:
     kitten = shutil.which(str(config.get("kitten_binary") or "kitten"))
     if kitten:
         env["KITTY_RUN_KITTEN"] = kitten
-    env["KITTY_RUN_LAUNCH"] = str(config.get("kitty_run_launch") or "vsplit")
     password_file = str(config.get("kitty_password_file") or "")
     if password_file:
         env["KITTY_RUN_PASSWORD_FILE"] = password_file
@@ -470,13 +365,6 @@ class KittyClient:
             raise BridgeError("Kitty ls returned invalid JSON.", "kitty_protocol", 502) from exc
         return flatten_windows(listing)
 
-    def window_info(self, window_id: int) -> dict[str, Any] | None:
-        """Return the window's `ls` record, or None when the window no longer exists."""
-        for window in self._listing():
-            if str(window.get("id", "")) == str(window_id):
-                return window
-        return None
-
     def resolve_window(self) -> dict[str, Any]:
         matches = [window for window in self._listing() if str(window.get("id", "")) == str(self.window_id)]
         if not matches:
@@ -488,24 +376,6 @@ class KittyClient:
         if len(matches) != 1:
             raise BridgeError("Activated Kitty window ID is not unique.", "target_ambiguous", 409)
         return matches[0]
-
-    def resolve_target(self) -> tuple[int, str]:
-        window = self.resolve_window()
-        return int(window["id"]), shell_from_window(window)
-
-    def send(self, window_id: int, wrapper: str) -> None:
-        # --stdin avoids putting command text in process arguments or logs.
-        self._run(
-            ["send-text", "--match", "id:" + str(window_id), "--stdin"],
-            input_data=wrapper.encode("utf-8"),
-            timeout=10,
-        )
-
-    def last_command_output(self, window_id: int) -> str:
-        return self._run(
-            ["get-text", "--match", "id:" + str(window_id), "--extent", "last_cmd_output"],
-            timeout=8,
-        )
 
 
 class BridgeState:
@@ -543,50 +413,24 @@ class BridgeState:
             raise BridgeError("No Kitty socket is recorded for this job.", "kitty_configuration", 503)
         return KittyClient(self.config, socket_path, window_id)
 
-    def _recovery_socket(self, pending: dict[str, Any]) -> str:
-        stored = pending.get("socket")
-        if isinstance(stored, str) and stored:
-            return stored
-        try:
-            activation = read_activation(self.activation_path)
-        except BridgeError:
-            return ""
-        return activation["socket"] if activation["window_id"] == int(pending["window_id"]) else ""
-
     def _recover(self, pending: dict[str, Any]) -> None:
         recovered = Job(
             job_id=pending["job_id"],
             marker=pending["marker"],
             window_id=int(pending["window_id"]),
-            socket=self._recovery_socket(pending),
-            status="uncertain",
-            error="Bridge restarted while this command was in flight. It will not be sent again.",
-            error_type="recovered_after_restart",
+            status="running",
             created_at=float(pending.get("created_at", time.time())),
         )
         with self.lock:
             self.jobs[recovered.job_id] = recovered
             self.active_job_id = recovered.job_id
-        if self.config["runner"] == "kitty_run":
-            # kitty_run.py ran as a child of the old service and is gone with it; there is no marker to look for.
-            self._finish(
-                recovered,
-                "lost",
-                error="The bridge restarted while this command was in flight. It may still be running in the claude window; it was not re-run.",
-                error_type="recovered_after_restart",
-            )
-            return
-        # A job whose Kitty instance is gone can never be observed again: release it at once
-        # instead of reserving the Runner across restarts. The command is never re-sent.
-        if self._injected_client is None and not (recovered.socket and Path(recovered.socket).exists()):
-            self._finish(
-                recovered,
-                "lost",
-                error="The Kitty socket of the interrupted job no longer exists (Kitty restarted). The command was not re-run.",
-                error_type="target_lost",
-            )
-            return
-        self._start_watcher(recovered, command=None)
+        # kitty_run.py ran as a child of the old service and is gone with it. The command is never re-sent.
+        self._finish(
+            recovered,
+            "lost",
+            error="The bridge restarted while this command was in flight. It may still be running in your terminal; it was not re-run.",
+            error_type="recovered_after_restart",
+        )
 
     def _read_pending(self) -> dict[str, Any] | None:
         try:
@@ -719,24 +563,7 @@ class BridgeState:
             self._raise_if_busy()
         # Resolve and validate the activated window before reserving or sending anything.
         client = self._client_for(activation["socket"], activation["window_id"])
-        window = client.resolve_window()
-        legacy = self.config["runner"] == "legacy"
-        if legacy:
-            shell_from_window(window)
-        window_id = int(window["id"])
-        if legacy and self.config["prompt_check"] and at_prompt_of(window) is False:
-            # Right after a job ends the prompt may not be redrawn yet; allow a short settle time.
-            settle_deadline = time.monotonic() + 2.0
-            while at_prompt_of(window) is False and time.monotonic() < settle_deadline:
-                time.sleep(0.2)
-                window = client.window_info(window_id) or window
-            if at_prompt_of(window) is False:
-                raise BridgeError(
-                    "The Runner shell is not at a prompt (a program is running in that window). "
-                    "Quit it, then retry; nothing was sent.",
-                    "shell_busy",
-                    409,
-                )
+        window_id = int(client.resolve_window()["id"])
         with self.lock:
             self._raise_if_busy()
             current = read_activation(self.activation_path)
@@ -744,7 +571,7 @@ class BridgeState:
                 raise BridgeError("Runner activation changed during submission; retry.", "activation_changed", 409)
             job_id = str(uuid.uuid4())
             marker = "__CLAUDE_KITTY_DONE_" + secrets.token_hex(16)
-            job = Job(job_id=job_id, marker=marker, window_id=window_id, socket=activation["socket"], cwd=str(window.get("cwd") or ""))
+            job = Job(job_id=job_id, marker=marker, window_id=window_id, socket=activation["socket"], shell_pid=activation["shell_pid"])
             # Persist only a random job ID, marker and window ID, never the command or output.
             self._write_pending(job)
             self.jobs[job_id] = job
@@ -752,7 +579,7 @@ class BridgeState:
             self._start_watcher(job, command=command)
             return job
 
-    def _start_watcher(self, job: Job, command: str | None) -> None:
+    def _start_watcher(self, job: Job, command: str) -> None:
         thread = threading.Thread(
             target=self._watch,
             args=(job, command),
@@ -760,15 +587,6 @@ class BridgeState:
             daemon=True,
         )
         thread.start()
-
-    def _set_uncertain(self, job: Job, error: str, error_type: str) -> None:
-        with self.lock:
-            if job.status in TERMINAL_STATUSES:
-                return
-            job.status = "uncertain"
-            job.error = error
-            job.error_type = error_type
-            job.updated_at = time.time()
 
     def _purge_results_locked(self) -> None:
         now = time.time()
@@ -820,106 +638,21 @@ class BridgeState:
             self._purge_results_locked()
             return True
 
-    def _try_complete(self, job: Job, require_start: bool) -> bool:
-        output = self._client_for(job.socket, job.window_id).last_command_output(job.window_id)
-        completion = parse_completion(output, job.marker, require_start=require_start)
-        partial = False
-        if completion is None and require_start:
-            # The end marker is unique to this job, so it proves completion even when the start
-            # marker scrolled out of Kitty's buffer or was cleared. The output is then incomplete.
-            completion = parse_completion(output, job.marker, require_start=False)
-            partial = completion is not None
-        if completion is None:
-            return False
-        raw_output, exit_code = completion
-        if partial:
-            raw_output = "[start marker lost; output may be incomplete]\n" + raw_output
-        limited, truncated = limit_output(raw_output, int(self.config["max_output_bytes"]))
-        self._finish(job, "completed", output=limited, exit_code=exit_code, truncated=truncated or partial)
-        return True
-
-    def _runner_shell_gone(self, job: Job) -> bool:
-        try:
-            value = json.loads(self.activation_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        if not isinstance(value, dict) or value.get("window_id") != job.window_id or value.get("socket") != job.socket:
-            return False
-        pid = value.get("shell_pid")
-        start = value.get("shell_start")
-        return type(pid) is int and isinstance(start, str) and process_start_ticks(pid) != start
-
-    def _probe(self, job: Job, ctx: dict[str, Any], now: float, require_start: bool) -> bool:
-        """Check the Runner window. Returns True when the job reached a terminal state."""
-        if self._runner_shell_gone(job):
-            self._finish(job, "lost", error="The Runner shell exited. The command was not re-run.", error_type="target_lost")
-            return True
-        try:
-            info = self._client_for(job.socket, job.window_id).window_info(job.window_id)
-        except BridgeError:
-            info = None
-        if info is None:
-            if ctx["unreachable_since"] is None:
-                ctx["unreachable_since"] = now
-            if now - ctx["unreachable_since"] >= float(self.config["target_lost_seconds"]):
-                self._finish(
-                    job,
-                    "lost",
-                    error="The Runner window is no longer reachable (Kitty closed or the shell exited). The command was not re-run.",
-                    error_type="target_lost",
-                )
-                return True
-            return False
-        ctx["unreachable_since"] = None
-        prompt = at_prompt_of(info)
-        if prompt is False:
-            ctx["seen_busy"] = True
-            ctx["idle_since"] = None
-            return False
-        if prompt is not True:
-            return False
-        if not ctx["seen_busy"] and now - ctx["started"] < float(self.config["start_grace_seconds"]):
-            return False
-        if ctx["idle_since"] is None:
-            ctx["idle_since"] = now
-        if now - ctx["idle_since"] < float(self.config["idle_confirm_seconds"]):
-            return False
-        # The shell is idle. Look once more for the marker before declaring the job lost.
-        try:
-            if self._try_complete(job, require_start):
-                return True
-        except BridgeError:
-            return False
-        self._finish(
-            job,
-            "aborted",
-            error=(
-                "The shell is back at its prompt but the completion marker was never seen "
-                "(command interrupted, e.g. Ctrl-C, never started, or marker lost). "
-                "The Runner was released; the command was not re-run."
-            ),
-            error_type="interrupted",
-        )
-        return True
-
     def _run_with_kitty_run(self, job: Job, command: str) -> None:
         script = kitty_run_script(self.config)
         if not script.is_file():
             self._finish(job, "aborted", error="kitty_run.py was not found at " + str(script) + ". Nothing was sent.", error_type="runner_unavailable")
             return
         timeout = int(self.config["timeout_seconds"])
-        argv = [sys.executable, "-I", str(script), "--to", "unix:" + job.socket, "--keep-cwd", "--stdin", "-t", str(timeout)]
-        if job.cwd and os.path.isdir(job.cwd):
-            argv += ["-C", job.cwd]
-        env = kitty_run_environment(self.config)
-        env["KITTY_RUN_BESIDE"] = str(job.window_id)
+        argv = [sys.executable, "-I", str(script), "--to", "unix:" + job.socket, "--window", str(job.window_id),
+                "--shell-pid", str(job.shell_pid), "--stdin", "-t", str(timeout)]
         try:
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=env,
+                env=kitty_run_environment(self.config),
             )
         except OSError as exc:
             self._finish(job, "aborted", error="Could not start kitty_run.py: " + str(exc) + ". Nothing was sent.", error_type="runner_unavailable")
@@ -951,80 +684,11 @@ class BridgeState:
             error_type=outcome["error_type"],
         )
 
-    def _watch(self, job: Job, command: str | None) -> None:
+    def _watch(self, job: Job, command: str) -> None:
         try:
-            if self.config["runner"] == "kitty_run":
-                if command is not None:
-                    self._run_with_kitty_run(job, command)
-                return
-            self._watch_inner(job, command)
+            self._run_with_kitty_run(job, command)
         except Exception as exc:  # never leave the Runner reserved by a dead watcher thread
             self._finish(job, "lost", error="Internal watcher error: " + repr(exc)[:300], error_type="watcher_failed")
-
-    def _watch_inner(self, job: Job, command: str | None) -> None:
-        if command is not None:
-            try:
-                wrapper = build_shell_wrapper(command, job.marker)
-                self._client_for(job.socket, job.window_id).send(job.window_id, wrapper)
-                with self.lock:
-                    if job.status not in TERMINAL_STATUSES:
-                        job.status = "running"
-                        job.error = ""
-                        job.error_type = ""
-                        job.updated_at = time.time()
-            except BridgeError as exc:
-                # A send-text transport error can occur after Kitty accepted the input.
-                # Treat it as uncertain and keep watching; never retry the command.
-                self._set_uncertain(job, str(exc), "kitty_communication")
-
-        started = time.monotonic()
-        deadline = started + int(self.config["timeout_seconds"])
-        base_interval = max(0.1, min(float(self.config["poll_interval_seconds"]), 2.0))
-        # Recovered jobs (command is None) may predate the start marker; new jobs always print it.
-        require_start = command is not None
-        # A recovered job was already running when the bridge stopped, so a prompt now means it ended.
-        ctx: dict[str, Any] = {
-            "started": started,
-            "seen_busy": command is None,
-            "idle_since": None,
-            "unreachable_since": None,
-        }
-        last_probe = 0.0
-        while True:
-            with self.lock:
-                if job.status in TERMINAL_STATUSES:
-                    return
-            now = time.monotonic()
-            try:
-                if self._try_complete(job, require_start):
-                    return
-                with self.lock:
-                    if job.status == "uncertain" and job.error_type != "execution_timeout" and now < deadline:
-                        job.status = "running"
-                        job.error = ""
-                        job.error_type = ""
-                        job.updated_at = time.time()
-            except BridgeError as exc:
-                self._set_uncertain(job, str(exc), exc.error_type)
-
-            if now - last_probe >= 1.0:
-                last_probe = now
-                if self._probe(job, ctx, now, require_start):
-                    return
-
-            if now >= deadline:
-                # The shell may still be busy with a long command, so the Runner stays reserved;
-                # the prompt probe above releases it as soon as the shell is idle again.
-                self._set_uncertain(
-                    job,
-                    "Completion marker was not observed before the configured timeout. The command was not retried; the shell remains reserved.",
-                    "execution_timeout",
-                )
-            elapsed = now - started
-            interval = base_interval if elapsed < 10 else max(base_interval, 0.5) if elapsed < 60 else max(base_interval, 1.0)
-            with self.lock:
-                uncertain = job.status == "uncertain"
-            time.sleep(max(1.0, interval) if uncertain else interval)
 
     def get_job(self, job_id: str) -> Job | None:
         with self.lock:
@@ -1056,25 +720,12 @@ class BridgeState:
             job = self.jobs.get(self.active_job_id) if self.active_job_id else None
         if job is None:
             return None
-        if self.config["runner"] == "kitty_run":
-            # Stopping kitty_run.py frees the Runner. The command itself keeps running in the claude window;
-            # the next run is then refused as "window busy" until it ends.
-            with self.lock:
-                proc = self.procs.get(job.job_id)
-            if proc is not None:
-                proc.terminate()
-        elif not force and self.config["prompt_check"]:
-            try:
-                info = self._client_for(job.socket, job.window_id).window_info(job.window_id)
-            except BridgeError:
-                info = None
-            if info is not None and at_prompt_of(info) is False:
-                raise BridgeError(
-                    "The Runner shell is still running a command (not at a prompt). Quit it, "
-                    "or release with force; after a forced release the next command is typed into that program.",
-                    "shell_busy",
-                    409,
-                )
+        # Stopping kitty_run.py frees the Runner. The command itself keeps running in the terminal; the next run is then
+        # refused as "window busy" until it ends. `force` is accepted for older clients and changes nothing.
+        with self.lock:
+            proc = self.procs.get(job.job_id)
+        if proc is not None:
+            proc.terminate()
         self._finish(job, "released", error="Released manually.", error_type="released")
         return job.job_id
 
@@ -1090,7 +741,6 @@ class BridgeState:
             return {
                 "ok": True,
                 "version": VERSION,
-                "runner": self.config["runner"],
                 "configured": True,
                 "activation": activation,
                 "kitty_window_id": activation.get("window_id"),
@@ -1236,24 +886,17 @@ def doctor(config_path: Path) -> int:
     print("Token:", token_path, "(mode 0600; do not paste into logs)")
     print("Bridge:", "http://127.0.0.1:" + str(config["port"]))
     script = kitty_run_script(config)
-    print("Runner:", config["runner"] + (" (" + str(script) + (")" if script.is_file() else ", NOT FOUND)") if config["runner"] == "kitty_run" else ""))
+    print("Runner:", str(script) + ("" if script.is_file() else " (NOT FOUND)"))
     try:
         activation = read_activation(config_path.parent / "active.json")
         client = KittyClient(config, activation["socket"], activation["window_id"])
         window = client.resolve_window()
-        shell = shell_from_window(window)
-        prompt = at_prompt_of(window)
         print(json.dumps({
             "ok": True,
             "socket": activation["socket"],
             "window_id": int(window["id"]),
-            "shell": shell,
-            "at_prompt": prompt,
-            "prompt_detection": (
-                "available" if prompt is not None
-                else "unavailable: busy-shell check and automatic release are inactive; use --release"
-            ),
-            "shell_integration": "not proven by ls; verify with the harmless marker probe before relying on output capture",
+            "shell": shell_name(activation["shell_pid"]),
+            "at_prompt": window.get("at_prompt"),
         }, indent=2))
         return 0
     except (BridgeError, json.JSONDecodeError) as exc:
@@ -1273,7 +916,10 @@ def activate(config_path: Path, shell_pid: int | None) -> int:
             raise BridgeError("KITTY_LISTEN_ON is not a unix:/ socket. Kitty remote control is not reachable from this shell.", "not_in_kitty", 409)
         socket_path = listen[len("unix:"):]
         pid = shell_pid if shell_pid is not None else os.getppid()
-        window_id, shell = KittyClient(config, socket_path, int(window_text)).resolve_target()
+        window_id = int(KittyClient(config, socket_path, int(window_text)).resolve_window()["id"])
+        shell = shell_name(pid)
+        if shell != "bash":
+            raise BridgeError("The Runner needs bash; this shell is " + (shell or "unknown") + ".", "unsupported_shell", 409)
         write_activation(config_path.parent / "active.json", window_id, socket_path, pid)
     except (BridgeError, json.JSONDecodeError) as exc:
         print("Activation failed:", str(exc))
@@ -1346,9 +992,9 @@ def main() -> int:
     group.add_argument("--deactivate", action="store_true", help="deactivate the Runner; new commands are refused")
     group.add_argument("--status", action="store_true", help="show whether the Runner is activated")
     group.add_argument("--release", action="store_true", help="release a Runner held by an unfinished job (service keeps running)")
-    group.add_argument("--print-shell-snippet", action="store_true", help="print the bash/zsh functions for ~/.bashrc or ~/.zshrc")
+    group.add_argument("--print-shell-snippet", action="store_true", help="print the bash functions for ~/.bashrc")
     parser.add_argument("--shell-pid", type=int, default=None, help="PID of the shell being activated (used with --activate)")
-    parser.add_argument("--force", action="store_true", help="with --release: release even if a program is still running in the Runner window")
+    parser.add_argument("--force", action="store_true", help="accepted for older clients; --release always releases")
     args = parser.parse_args()
 
     if args.print_shell_snippet:

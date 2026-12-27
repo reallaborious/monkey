@@ -80,7 +80,7 @@ class RunTests(unittest.TestCase):
             self.sent.append(data)
             return ""
         with mock.patch.object(kitty_run, "kitten", kitten), \
-                mock.patch.object(kitty_run, "find_window", lambda: self.window(2, status)):
+                mock.patch.object(kitty_run, "find_window", lambda window_id: self.window(2, status)):
             return kitty_run.run(self.window(1), command, 5)
 
     def test_one_line_command_is_typed_key_by_key_exactly_as_given(self):
@@ -110,86 +110,120 @@ class RunTests(unittest.TestCase):
         self.assertEqual(kitty_run.typed_form("a\nb"), "{\na\nb\n}")
 
 
-class LaunchTests(unittest.TestCase):
-    def calls(self, kind=None, beside=None, layout="fat", env=None):
-        """Every kitten call open_window makes, with one tab holding windows 7 and 8."""
-        made = []
-        window = {"at_prompt": True, "user_vars": {kitty_run.RC: "0"}, "id": 3, "cwd": "/tmp"}
-        listing = json.dumps([{"is_focused": True, "tabs": [
-            {"is_active": True, "layout": layout, "windows": [{"id": 7}, {"id": 8}]}]}])
+def message_of(call):
+    """(exit code, stderr) of a call that must end in fail()."""
+    raw = io.BytesIO()
+    with contextlib.redirect_stderr(io.TextIOWrapper(raw, encoding="utf-8", write_through=True)):
+        try:
+            call()
+        except SystemExit as stop:
+            return stop.code, raw.getvalue().decode()
+    raise AssertionError("not refused")
 
-        def kitten(*args, **kw):
-            made.append(args)
-            return listing if args[0] == "ls" else ""
+
+def terminal(at_prompt=True, pid=100, shell="/bin/bash", **user_vars):
+    return {"id": 4, "pid": 100, "cwd": "/", "at_prompt": at_prompt, "user_vars": user_vars,
+            "foreground_processes": [{"pid": pid, "cmdline": [shell, "--posix"], "cwd": "/tmp"}]}
+
+
+class ShellTests(unittest.TestCase):
+    def test_bash_waiting_at_its_prompt_is_accepted(self):
+        for name in ("/bin/bash", "-bash", "bash"):
+            self.assertEqual(kitty_run.shell_of(terminal(shell=name), 100)["cwd"], "/tmp")
+
+    def test_nothing_is_typed_into_another_program_a_busy_shell_or_another_shell(self):
+        for window, code, text in ((terminal(pid=200), 3, "another program or a nested shell"),
+                                   (terminal(at_prompt=False), 3, "a command is running"),
+                                   (terminal(shell="/usr/bin/fish"), 2, "not bash")):
+            status, message = message_of(lambda: kitty_run.shell_of(window, 100))
+            self.assertEqual(status, code)
+            self.assertIn(text, message)
+
+
+class FlowTests(unittest.TestCase):
+    """main() up to the typed command; kitten and the window are replaced."""
+
+    def flow(self, window):
+        made = []
         with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.dict(os.environ, env or {}, clear=True), \
                 mock.patch.object(kitty_run, "LOG", os.path.join(directory, "log")), \
-                mock.patch.object(kitty_run, "kitten", kitten), \
-                mock.patch.object(kitty_run, "wait", lambda ready, seconds: window), \
-                mock.patch.object(kitty_run, "find_bash", lambda: "/bin/bash"):
-            kitty_run.open_window("/tmp", *([kind, beside] if kind else []))
+                mock.patch.object(sys, "argv", ["kitty_run.py", "--window", "4", "echo hi"]), \
+                mock.patch.object(kitty_run, "setup", lambda to: None), \
+                mock.patch.object(kitty_run, "kitten", lambda *args, **kw: made.append((args, kw.get("data"))) or ""), \
+                mock.patch.object(kitty_run, "find_window", lambda window_id: window), \
+                mock.patch.object(kitty_run, "wait", lambda window_id, ready, seconds: {**window, "user_vars": {
+                    kitty_run.HOOK: "100", kitty_run.DONE: "1 0"}}), \
+                mock.patch.object(kitty_run, "run", side_effect=SystemExit("ran")):
+            with self.assertRaises(SystemExit):
+                kitty_run.main()
         return made
 
-    def launched(self, *args, **kwargs):
-        return [call for call in self.calls(*args, **kwargs) if call[0] == "launch"][0]
+    def test_the_first_run_in_a_shell_attaches_the_watcher_and_loads_the_hook(self):
+        made = self.flow(terminal())
+        self.assertEqual([args[0] for args, _ in made], ["kitten", "send-text"])
+        self.assertEqual(made[0][0][1], "--match=id:4")
+        self.assertEqual(made[0][0][2], str(SCRIPT))
+        self.assertIn(b" . ", made[1][1])
+        self.assertTrue(made[1][1].endswith(b".hook\r"))
 
-    def test_the_default_is_a_vertical_split_in_the_tab_of_the_given_window(self):
-        made = self.calls("vsplit", 8)
-        self.assertEqual([call[0] for call in made], ["ls", "goto-layout", "launch"])
-        self.assertEqual(made[1], ("goto-layout", "--match=window_id:8", "splits"))
-        for wanted in ("--type=window", "--location=vsplit", "--match=window_id:8", "--keep-focus"):
-            self.assertIn(wanted, made[2])
-        self.assertIn("--location=vsplit", self.launched())
+    def test_a_shell_that_has_the_hook_gets_only_the_command(self):
+        made = self.flow(terminal(**{kitty_run.HOOK: "100"}))
+        self.assertEqual([args[0] for args, _ in made], ["kitten"])
 
-    def test_a_tab_already_in_the_splits_layout_keeps_it(self):
-        self.assertNotIn("goto-layout", [call[0] for call in self.calls("vsplit", 8, layout="splits")])
+    def test_no_window_tab_or_split_is_ever_created(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        for action in ('"launch"', '"goto-layout"', '"close-window"'):
+            self.assertNotIn(action, source)
 
-    def test_without_beside_the_own_window_then_the_active_tab_is_used(self):
-        self.assertIn("--match=window_id:8", self.launched(env={"KITTY_WINDOW_ID": "8"}))
-        self.assertIn("--match=window_id:7", self.launched())
-        self.assertIn("--match=window_id:7", self.launched(env={"KITTY_WINDOW_ID": "99"}))
 
-    def test_a_beside_window_that_is_gone_stops_before_anything_is_created(self):
-        with contextlib.redirect_stderr(io.TextIOWrapper(io.BytesIO())), self.assertRaises(SystemExit) as stop:
-            self.calls("vsplit", 99)
-        self.assertEqual(stop.exception.code, 2)
+class WatcherTests(unittest.TestCase):
+    class Watchers:
+        def __init__(self):
+            self.on_set_user_var, self.on_cmd_startstop = [], []
 
-    def test_tab_window_and_os_window_are_still_available(self):
-        for kind in ("tab", "window", "os-window"):
-            made = self.calls(kind)
-            self.assertEqual([call[0] for call in made], ["launch"])
-            self.assertIn("--type=" + kind, made[0])
-            self.assertEqual("--tab-title=claude" in made[0], kind == "tab")
+        def copy(self):
+            other = type(self)()
+            other.on_set_user_var, other.on_cmd_startstop = list(self.on_set_user_var), list(self.on_cmd_startstop)
+            return other
 
-    def chosen(self, argv, env):
-        """The window type main() passes to open_window for this command line and environment."""
-        def stop(here, kind, beside):
-            raise SystemExit(kind)
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", ["kitty_run.py"] + argv), \
-                mock.patch.object(kitty_run, "check_command", lambda command: None), \
-                mock.patch.object(kitty_run, "setup", lambda to: None), \
-                mock.patch.object(kitty_run, "take_lock", lambda seconds: None), \
-                mock.patch.object(kitty_run, "find_window", lambda: None), \
-                mock.patch.object(kitty_run, "open_window", stop):
-            with self.assertRaises(SystemExit) as caught:
-                kitty_run.main()
-        return caught.exception.code
+    class Window:
+        def __init__(self, watchers):
+            self.watchers, self.user_vars = watchers, {}
 
-    def test_the_environment_and_the_option_choose_the_type(self):
-        self.assertEqual(self.chosen(["x"], {"KITTY_RUN_LAUNCH": "os-window"}), "os-window")
-        self.assertEqual(self.chosen(["-L", "window", "x"], {}), "window")
-        self.assertEqual(self.chosen(["-L", "window", "x"], {"KITTY_RUN_LAUNCH": "os-window"}), "window")
-        self.assertEqual(self.chosen(["x"], {}), "vsplit")
+        def set_user_var(self, key, value):
+            if value is None:
+                self.user_vars.pop(key, None)
+            else:
+                self.user_vars[key] = value
 
-    def test_a_bad_value_from_the_environment_is_refused(self):
-        raw = io.BytesIO()
-        errors = io.TextIOWrapper(raw, encoding="utf-8", write_through=True)
-        with mock.patch.dict(os.environ, {"KITTY_RUN_LAUNCH": "floating"}), mock.patch.object(sys, "argv", ["kitty_run.py", "x"]), \
-                contextlib.redirect_stderr(errors):
-            with self.assertRaises(SystemExit) as stop:
-                kitty_run.main()
-        self.assertEqual(stop.exception.code, 2)
-        self.assertIn("KITTY_RUN_LAUNCH must be one of", raw.getvalue().decode())
+        def cmd_output(self):
+            return "out\n"
+
+    def test_attaching_twice_leaves_one_watcher_of_each_kind_and_keeps_others(self):
+        other = lambda *args: None
+        watchers = self.Watchers()
+        watchers.on_set_user_var.append(other)
+        window = self.Window(watchers)
+        boss = mock.Mock(window_id_map={4: window})
+        for _ in range(2):
+            kitty_run.handle_result(["kitty_run.py", "/tmp/out"], None, 4, boss)
+        self.assertEqual(window.watchers.on_set_user_var, [other, kitty_run.on_set_user_var])
+        self.assertEqual(window.watchers.on_cmd_startstop, [kitty_run.on_cmd_startstop])
+        self.assertEqual(window.user_vars[kitty_run.OUT], "/tmp/out")
+        self.assertTrue(kitty_run.handle_result.no_ui)
+
+    def test_status_stores_the_output_and_a_command_without_a_report_drops_the_hook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = os.path.join(directory, "out")
+            window = self.Window(self.Watchers())
+            window.user_vars.update({kitty_run.OUT: out, kitty_run.HOOK: "100"})
+            kitty_run.on_set_user_var(None, window, {"key": kitty_run.RC, "value": "7"})
+            self.assertEqual(window.user_vars[kitty_run.DONE], "1 7")
+            self.assertEqual(Path(out).read_text(encoding="utf-8"), "out\n")
+            kitty_run.on_cmd_startstop(None, window, {"is_start": False})
+            self.assertIn(kitty_run.HOOK, window.user_vars)  # that command reported
+            kitty_run.on_cmd_startstop(None, window, {"is_start": False})
+            self.assertNotIn(kitty_run.HOOK, window.user_vars)  # this one did not
 
 
 class SetupAndArgumentTests(unittest.TestCase):
@@ -201,7 +235,14 @@ class SetupAndArgumentTests(unittest.TestCase):
             kitty_run.setup("unix:/tmp/k.sock")
         self.assertEqual(kitty_run.PREFIX, [sys.executable, "@", "--to", "unix:/tmp/k.sock"])
 
-    def run_main(self, argv, stdin=b""):
+    def test_a_window_must_be_named(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code, message = self.run_main(["echo hi"], window=False)
+        self.assertEqual(code, 2)
+        self.assertIn("--window", message)
+
+    def run_main(self, argv, stdin=b"", window=True):
+        argv = (["--window", "4"] if window else []) + argv
         raw = io.BytesIO()
         errors = io.TextIOWrapper(raw, encoding="utf-8", write_through=True)
         with mock.patch.object(sys, "argv", ["kitty_run.py"] + argv), \

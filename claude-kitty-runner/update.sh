@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Kitty: Command Runner updater. One command: pull, back up, install, restart the service, close the old claude window.
-# version: 1.0.0
+# Kitty: Command Runner updater. One command: pull, back up, install, restart the service.
+# version: 1.0.1
 # usage: update.sh             update from main once main contains this script, else from the current branch
 #        update.sh BRANCH      update from BRANCH
 #        update.sh --rollback  restore what was installed before the last update that changed something
@@ -55,7 +55,8 @@ try:
     closed = done.returncode == 0
 except Exception:
     closed = False
-print("Closed the old claude window; the next command opens a new one." if closed else "No claude window was closed.")
+if closed:
+    print("Closed the claude window of the previous version.")
 PY
 }
 
@@ -115,20 +116,6 @@ apply() {
     cp -a "$UNIT" "$BACKUP/unit.service"
   fi
   bash "$REPO/claude-kitty-runner/install.sh" > /dev/null
-  # 1.2.0 wrote its default "tab" into a new config.json; that is not a choice, so the new default applies.
-  if [ "$old" = 1.2.0 ]; then
-    python3 - "$CONFIG_DIR/config.json" <<'PY'
-import json, sys
-path = sys.argv[1]
-with open(path, encoding="utf-8") as stream:
-    config = json.load(stream)
-if config.get("kitty_run_launch") == "tab":
-    del config["kitty_run_launch"]
-    with open(path, "w", encoding="utf-8") as stream:
-        json.dump(config, stream, ensure_ascii=False, indent=2)
-        stream.write("\n")
-PY
-  fi
   echo "Installed $(git -C "$REPO" rev-parse --short HEAD): bridge ${old:-none} -> $(installed_version)"
   restart_when_idle
 }

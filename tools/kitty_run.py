@@ -1,67 +1,75 @@
 #!/usr/bin/env python3
-# kitty_run: type one command verbatim into a dedicated kitty window, print its output, return its exit status.
-# version: 0.3.1
-# usage:  kitty_run.py [--to ADDRESS] [-C DIR] [-K] [-L vsplit|tab|window|os-window] [--beside ID] [-t SECONDS] [--stdin] ['COMMAND']
+# kitty_run: type one command verbatim into an existing kitty window, print its output, return its exit status.
+# version: 0.3.2
+# usage:  kitty_run.py --window ID [--shell-pid PID] [--to ADDRESS] [-t SECONDS] [--stdin] ['COMMAND']
 # kitty:  needs a running kitty with remote control on a socket, for example
 #         kitty --listen-on unix:/run/user/1000/kitty.sock -o allow_remote_control=socket-only
 #         (kitty.conf can stay as it is; shell integration must be on, which is the default)
 #         written against kitty 0.32.2, which does not tell watchers the exit status; the shell reports it instead
-# window: one window titled "claude" (found again by its user var, in any tab) running bash with an rc file (LOG.rc) that loads ~/.bashrc and then reports each
-#         exit status to kitty. Commands are typed in unchanged, so its screen and history show only the real commands.
+# window: --window (or $KITTY_RUN_WINDOW) names the window; no window, tab or split is ever created. Its bash (--shell-pid,
+#         default the window's own process) must be at its prompt and in the foreground, so nothing is typed into an editor,
+#         an ssh session or a nested shell. The shell is shared with you: cd and variables set by a command stay, and a
+#         half-typed line is cleared first (Ctrl+Y brings it back).
+# setup:  automatic. This file is attached to the window as a watcher (`kitten @ kitten`), and on the first run in a shell
+#         the line " . LOG.hook" is typed into it: a PROMPT_COMMAND hook that reports each exit status to kitty.
 # socket: --to ADDRESS, else $KITTY_RUN_TO, else $KITTY_LISTEN_ON. Never guessed: with none of them the run is refused.
 # kitten: looked up on PATH and in the usual install directories; else set KITTY_RUN_KITTEN=/full/path/to/kitten
-#         a restricted remote-control password: KITTY_RUN_PASSWORD_FILE=/path (it must allow ls, goto-layout, launch, send-text, get-text)
+#         a restricted remote-control password: KITTY_RUN_PASSWORD_FILE=/path (it must allow ls, kitten, send-text,
+#         get-text, set-user-vars)
 # lines:  a command with newlines or tabs is typed as one bracketed paste, so nothing is completed or run line by line.
 #         With newlines it goes between a "{" line and a "}" line: bash then sees one command, runs it in this shell
-#         (cd and variables persist) and kitty marks one output for all of it; without the braces kitty would keep only
-#         the output of the last line. A one-line command is typed key by key, exactly as given.
-# cwd:    -C DIR runs in DIR (default: the current directory) and cds there when the window is elsewhere; -K (--keep-cwd)
-#         never cds, so what an earlier command changed stays (DIR is then only where a new window starts)
-# stdin:  --stdin reads the command from standard input instead of the argument list (it stays out of the process list)
-# daemon: works without a tty and with a minimal environment (systemd --user): set KITTY_RUN_TO, pass -C DIR
-#         (a service starts in $HOME), and set KITTY_RUN_KITTEN if kitten is not on the service's PATH
+#         and kitty marks one output for all of it; without the braces kitty would keep only the output of the last line.
+#         A one-line command is typed key by key, exactly as given.
+# daemon: works without a tty and with a minimal environment (systemd --user): set KITTY_RUN_TO, and KITTY_RUN_KITTEN if
+#         kitten is not on the service's PATH
 # log:    ~/.claude_commands.log (override: KITTY_RUN_LOG), tab separated: time, exit status, directory, command
 #         (a command with newlines or tabs is written as one JSON string, so a record stays on one line)
-#         next to it: LOG.lock (one run at a time), LOG.out (output of the last command), LOG.rc (rc file of the window)
+#         next to it: LOG.lock (one run at a time), LOG.out (output of the last command), LOG.hook (the shell hook)
 # exit:   the command's status; 2 setup or usage error; 3 window busy or another run holds the lock; 4 kitty gave
 #         no result although the prompt is back (the command may have run); 124 timeout
-# launch: where a missing claude window is created, -L/--launch or $KITTY_RUN_LAUNCH:
-#         "vsplit" (default): side by side with your window, vertical divider, in the tab of window --beside ID ($KITTY_RUN_BESIDE),
-#         else of the window kitty_run runs in ($KITTY_WINDOW_ID), else of the active window; that tab is switched to kitty's
-#         "splits" layout, the only one that takes a split direction
-#         "tab" (its own tab titled "claude"), "os-window" (its own OS window), "window" (a pane in the active tab, placed by
-#         that tab's layout). The focus stays where it was in all four. An existing claude window is reused wherever it is.
-# kitty also loads this file as a window watcher and keeps the first version it loaded: restart kitty after replacing it.
 import os
 import sys
 
-MARK = "claude_run"  # user var that identifies the dedicated window
 OUT = "claude_out"  # user var: file that receives the output of the last command
 DONE = "claude_done"  # user var: "<commands finished> <last exit status>"
 RC = "claude_rc"  # user var: exit status, set by the shell right before each prompt
+HOOK = "claude_hook"  # user var: PID of the shell that has loaded the hook
 LOG = os.path.abspath(os.environ.get("KITTY_RUN_LOG") or os.path.expanduser("~/.claude_commands.log"))
 CALL = 20  # seconds allowed for one kitten call
 STALL = 8  # seconds at an idle prompt after which a missing result counts as lost
-LAUNCH = ("vsplit", "tab", "window", "os-window")  # where a missing claude window is created
 PREFIX = ["kitten", "@"]  # replaced by setup()
 
-# Sourced by the window's bash instead of ~/.bashrc. The hook goes first in PROMPT_COMMAND so that $? is still the status of
+# Sourced once into the shell that runs the commands. The hook goes first in PROMPT_COMMAND so that $? is still the status of
 # the command that just ended; it reports it through kitty's user variables (OSC 1337) and gives $? back unchanged.
-RCFILE = r'''# written by kitty_run.py for the bash of the claude window; replaced whenever that window is opened
-[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+HOOK_SCRIPT = r'''# written by kitty_run.py; sourced into the shell where commands run
 __kitty_run_status() { local s=$?; printf '\033]1337;SetUserVar=claude_rc=%s\007' "$(printf %s "$s" | command base64)"; return "$s"; }
-if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-    PROMPT_COMMAND=(__kitty_run_status "${PROMPT_COMMAND[@]}")
-else
-    PROMPT_COMMAND="__kitty_run_status${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
-fi
+case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in
+    *__kitty_run_status*) ;;
+    "declare -a"*) PROMPT_COMMAND=(__kitty_run_status "${PROMPT_COMMAND[@]}") ;;
+    *) PROMPT_COMMAND="__kitty_run_status${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
+printf '\033]1337;SetUserVar=claude_hook=%s\007' "$(printf %s "$$" | command base64)"
 '''
 
 def private(path, flags):
     return os.open(path, flags, 0o600)
 
+def handle_result(args, data, target_window_id, boss):
+    """Run inside kitty by `kitten @ kitten THIS_FILE OUTPUT_FILE`: make on_set_user_var a watcher of that window."""
+    window = boss.window_id_map.get(target_window_id)
+    if window is None:
+        return "no such window"
+    watchers = window.watchers.copy()  # replaces those attached by an earlier run, so updates apply without a kitty restart
+    for name, mine in (("on_set_user_var", on_set_user_var), ("on_cmd_startstop", on_cmd_startstop)):
+        setattr(watchers, name, [w for w in getattr(watchers, name) if not getattr(w, "kitty_run", False)] + [mine])
+    window.watchers = watchers
+    window.set_user_var(OUT, args[1])
+    return "attached"
+
+handle_result.no_ui = True  # no overlay window: kitty calls handle_result directly
+
 def on_set_user_var(boss, window, data):  # called by kitty, not by this script
-    if data["key"] != RC or data["value"] is None:
+    if data["key"] != RC or data["value"] is None or OUT not in window.user_vars:
         return
     # The status arrives before the prompt is drawn, so the output of the command still ends at the cursor. Read it now:
     # after the prompt is drawn, the next prompt overwrites kitty's start-of-output mark when the output is empty or has no
@@ -73,7 +81,17 @@ def on_set_user_var(boss, window, data):  # called by kitty, not by this script
     except Exception as error:  # kitty would only print this on its own stderr
         status = f"watcher failed: {error!r}"
     count = int(window.user_vars.get(DONE, "0").split()[0]) + 1
+    window.claude_reported = True
     window.set_user_var(DONE, f"{count} {status}")
+
+def on_cmd_startstop(boss, window, data):  # called by kitty
+    if data["is_start"]:
+        return
+    if not getattr(window, "claude_reported", True) and HOOK in window.user_vars:
+        window.set_user_var(HOOK, None)  # a command ended without a report: the hook is gone, load it on the next run
+    window.claude_reported = False
+
+on_set_user_var.kitty_run = on_cmd_startstop.kitty_run = True
 
 def fail(message, code=2):
     sys.stdout.flush()
@@ -124,7 +142,7 @@ def find_bash():
     import shutil
     path = shutil.which("bash") or "/bin/bash"
     if not (os.path.isfile(path) and os.access(path, os.X_OK)):
-        fail(f"bash not found (PATH={os.environ.get('PATH', '')}); the claude window runs bash")
+        fail(f"bash not found (PATH={os.environ.get('PATH', '')})")
     return path
 
 def setup(to):
@@ -166,23 +184,23 @@ def kitten(*args, data=None):
         fail(result.stderr.decode(errors="replace").strip() or f"kitten @ {args[0]} failed")
     return result.stdout.decode(errors="replace")
 
-def find_window():
+def find_window(window_id):
     import json
     for os_window in json.loads(kitten("ls") or "[]"):
         for tab in os_window["tabs"]:
             for window in tab["windows"]:
-                if window["user_vars"].get(MARK) == "1":
+                if window["id"] == window_id:
                     return window
     return None
 
-def wait(ready, seconds):
+def wait(window_id, ready, seconds):
     """Poll the window until ready(window) is true or time runs out. Return the last state."""
     import time
     end = time.monotonic() + seconds
     while True:
-        window = find_window()
+        window = find_window(window_id)
         if window is None:
-            fail("the claude window is closed")
+            fail("the terminal closed")
         if ready(window) or time.monotonic() >= end:
             return window
         time.sleep(0.1)
@@ -194,8 +212,7 @@ def lost(window):
     variables = window["user_vars"]
     return (f"the prompt is back but kitty reported no result within {STALL}s; the command may have run "
             f"({RC}={variables.get(RC)!r}, {DONE}={variables.get(DONE)!r}). "
-            f"If {RC} is empty the shell hook never ran: close the claude window and run again. "
-            "If it is set, kitty is not using this file as watcher: restart kitty.")
+            "The shell hook is loaded again on the next run.")
 
 def typed_form(command):
     """The text that goes into the window: the command itself; with several lines, between { and } lines."""
@@ -213,9 +230,9 @@ def run(window, command, timeout):
     kitten("send-text", f"--match=id:{window['id']}", "--stdin", data=b"\x05\x15" + typed + b"\r")
     end, idle, status, problem = time.monotonic() + timeout, None, None, ""
     while True:
-        window = find_window()
+        window = find_window(window["id"])
         if window is None:
-            fail("the claude window is closed")
+            fail("the terminal closed; the command may have run", 4)
         now = time.monotonic()
         if window["at_prompt"] and finished_count(window) != before:
             text = window["user_vars"][DONE].partition(" ")[2]
@@ -276,92 +293,79 @@ def check_command(command):
     if result.returncode or result.stderr:
         fail(f"syntax check failed, not sent: {result.stderr.decode(errors='replace').strip()}")
 
-def tab_next_to(beside):
-    """(window id, layout) of the tab a vsplit goes into: the tab of window `beside`, else of this process's window,
-    else the active tab. The id is one of that tab's windows, for kitten's --match=window_id:ID."""
-    import json
-    os_windows = json.loads(kitten("ls") or "[]")
-    tabs = [tab for os_window in os_windows for tab in os_window["tabs"]]
-    own = os.environ.get("KITTY_WINDOW_ID", "")
-    for wanted in (beside, int(own) if own.isdigit() else None):
-        for tab in tabs:
-            if wanted is not None and any(window["id"] == wanted for window in tab["windows"]):
-                return wanted, tab.get("layout")
-        if beside is not None:
-            fail(f"window {beside} is not open; nothing sent")
-    for key in ("is_focused", "last_focused", None):
-        for os_window in os_windows:
-            if key is None or os_window.get(key):
-                for tab in os_window["tabs"]:
-                    if tab.get("is_active") and tab["windows"]:
-                        return tab["windows"][0]["id"], tab.get("layout")
-    fail("no active kitty tab to split; nothing sent")
+def shell_of(window, shell_pid):
+    """The entry of the shell in the window's foreground processes. Refuses unless that bash is waiting at its prompt."""
+    front = [p for p in window.get("foreground_processes") or [] if p.get("pid") == shell_pid]
+    if not front:
+        fail("window busy (another program or a nested shell is in the foreground of that terminal); nothing sent", 3)
+    if not window["at_prompt"]:
+        fail("window busy (a command is running, or this shell lost kitty's prompt marks, e.g. after `exec bash`; then use a new terminal); "
+             "nothing sent", 3)
+    name = os.path.basename((front[0].get("cmdline") or [""])[0]).lstrip("-")
+    if name != "bash":
+        fail(f"that terminal runs {name or 'an unknown shell'}, not bash; nothing sent")
+    return front[0]
 
-def open_window(here, kind="vsplit", beside=None):
-    path = LOG + ".rc"
+def load_hook(window_id, shell_pid):
+    """Type one line that loads the hook into the shell. Return the window once the hook has reported."""
+    import shlex
+    path = LOG + ".hook"
     try:
         with open(path, "w", encoding="utf-8", opener=private) as file:
-            file.write(RCFILE)
+            file.write(HOOK_SCRIPT)
     except OSError as error:
         fail(f"cannot write {path}: {error}")
-    if kind == "vsplit":
-        target, layout = tab_next_to(beside)
-        if layout != "splits":
-            kitten("goto-layout", f"--match=window_id:{target}", "splits")
-        placement = ["--type=window", "--location=vsplit", f"--match=window_id:{target}"]
-    else:
-        placement = [f"--type={kind}", *(["--tab-title=claude"] if kind == "tab" else [])]
-    kitten("launch", *placement, "--keep-focus", "--title=claude",
-           f"--cwd={here}", f"--var={MARK}=1", f"--var={OUT}={LOG}.out", f"--watcher={os.path.abspath(__file__)}",
-           "--", find_bash(), "--rcfile", path)
+    # the leading space keeps the line out of bash history where HISTCONTROL has ignorespace
+    line = os.fsencode(f" . {shlex.quote(path)}")
+    kitten("send-text", f"--match=id:{window_id}", "--stdin", data=b"\x05\x15" + line + b"\r")
     def ready(state):
-        return state["at_prompt"] and RC in state["user_vars"]
-    window = wait(ready, 20)
+        return state["at_prompt"] and state["user_vars"].get(HOOK) == str(shell_pid) and DONE in state["user_vars"]
+    window = wait(window_id, ready, 10)
     if not ready(window):
-        fail(f"new window not ready after 20s (at_prompt={window['at_prompt']}, {RC}={window['user_vars'].get(RC)!r}): "
-             f"kitty shell integration must be on, and bash must get through {path}")
+        fail(f"the shell hook did not report within 10s ({HOOK}={window['user_vars'].get(HOOK)!r}, "
+             f"{DONE}={window['user_vars'].get(DONE)!r}); the command was not sent")
     return window
 
 def main():
-    import argparse, shlex
-    parser = argparse.ArgumentParser(description="Run one command verbatim in a dedicated kitty window.")
+    import argparse
+    parser = argparse.ArgumentParser(description="Run one command verbatim in an existing kitty window.")
+    parser.add_argument("--window", metavar="ID", type=int, default=os.environ.get("KITTY_RUN_WINDOW") or None,
+                        help="kitty window that runs the command (default: $KITTY_RUN_WINDOW)")
+    parser.add_argument("--shell-pid", metavar="PID", type=int, default=os.environ.get("KITTY_RUN_SHELL_PID") or None,
+                        help="bash that must be in the foreground there (default: $KITTY_RUN_SHELL_PID, else the window's process)")
     parser.add_argument("--to", metavar="ADDRESS", help="kitty socket, e.g. unix:/run/user/1000/kitty.sock (default: $KITTY_RUN_TO, then $KITTY_LISTEN_ON)")
-    parser.add_argument("-C", "--cwd", metavar="DIR", help="run the command in DIR (default: the current directory)")
-    parser.add_argument("-K", "--keep-cwd", action="store_true", help="do not cd: run where the window already is (DIR is only where a new window starts)")
     parser.add_argument("-t", "--timeout", type=float, default=110, help="seconds to wait for the lock and, separately, for the command (default 110)")
-    parser.add_argument("-L", "--launch", choices=LAUNCH, default=os.environ.get("KITTY_RUN_LAUNCH") or "vsplit",
-                        help='where to create the claude window when there is none (default: $KITTY_RUN_LAUNCH, else "vsplit")')
-    parser.add_argument("--beside", metavar="ID", type=int, default=os.environ.get("KITTY_RUN_BESIDE") or None,
-                        help="vsplit: kitty window to open the claude window next to (default: $KITTY_RUN_BESIDE)")
     parser.add_argument("--stdin", action="store_true", help="read the command from standard input instead of the argument list")
     parser.add_argument("command", nargs="?", help="the command, quoted as a single argument; may have several lines")
     args = parser.parse_args()
     if args.stdin == (args.command is not None):
         parser.error("give the command either as an argument or with --stdin")
-    if args.launch not in LAUNCH:
-        parser.error(f"KITTY_RUN_LAUNCH must be one of: {', '.join(LAUNCH)} (got {args.launch!r})")
+    if args.window is None:
+        parser.error("name the window with --window ID or $KITTY_RUN_WINDOW")
     command = args.command if not args.stdin else sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
     command = command.rstrip("\n")
     check_command(command)
-    here = os.path.abspath(args.cwd or os.getcwd())
-    if not os.path.isdir(here):
-        fail(f"not a directory: {here}")
     setup(args.to)
     lock = take_lock(args.timeout)
-    window = find_window() or open_window(here, args.launch, args.beside)
-    if not window["at_prompt"]:
-        fail("window busy (a command is still running or waiting for input); nothing sent", 3)
-    if not args.keep_cwd and os.path.realpath(window["cwd"]) != os.path.realpath(here):
-        status, problem, window = run(window, f"cd {shlex.quote(here)}", 20)
-        if status != 0:
-            fail("cd failed; command not sent" if status else f"cd gave no result ({problem}); command not sent")
+    window = find_window(args.window)
+    if window is None:
+        fail(f"window {args.window} is closed; nothing sent. Run claude-runner-on in the terminal to use")
+    shell_pid = args.shell_pid or window["pid"]
+    shell = shell_of(window, shell_pid)
+    kitten("kitten", f"--match=id:{args.window}", os.path.abspath(__file__), LOG + ".out")
+    if window["user_vars"].get(HOOK) != str(shell_pid):
+        window = load_hook(args.window, shell_pid)
+    else:
+        window = find_window(args.window)
+    window["cwd"] = shell.get("cwd") or window["cwd"]  # for the log
     status, problem, window = run(window, command, args.timeout)
-    output = window["user_vars"][OUT]
+    output = window["user_vars"].get(OUT, LOG + ".out")
     if status is None:
-        emit(kitten("get-text", f"--match=id:{window['id']}", "--extent=screen").encode("utf-8", "replace"))
+        emit(kitten("get-text", f"--match=id:{args.window}", "--extent=screen").encode("utf-8", "replace"))
         if problem == "timeout":
-            fail(f"no completion after {args.timeout:g}s: still running or waiting for input in the claude window; "
+            fail(f"no completion after {args.timeout:g}s: still running or waiting for input in that terminal; "
                  f"output goes to {output} when it ends", 124)
+        kitten("set-user-vars", f"--match=id:{args.window}", HOOK)  # no value: removes it, e.g. after `exec bash`
         fail(problem, 4)
     with open(output, "rb") as file:
         emit(file.read())

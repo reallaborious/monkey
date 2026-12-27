@@ -1,10 +1,11 @@
 // ==UserScript==
-// @name         Claude: Kitty Runner 1.0.2
+// @name         Claude: Kitty Runner 1.0.3
 // @namespace    local.claude.kitty-runner
-// @version      1.0.2
-// @description  Runs shell-like and unlabelled code blocks in a configured Kitty window and appends the result to Claude's composer.
+// @version      1.0.3
+// @description  Runs shell-like and unlabelled code blocks in a configured Kitty window and appends the result to the current Claude or ChatGPT draft.
 // @author       reallaborious
 // @match        https://claude.ai/*
+// @match        https://chatgpt.com/*
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiNkOTc3NTciLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjM0IiByPSIxNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjQiLz48cGF0aCBkPSJNMzIgMjR2MTBsNyA1IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PHBhdGggZD0iTTI3IDEyaDEwIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PC9zdmc+
 // @run-at       document-idle
 // @grant        GM_getValue
@@ -23,6 +24,10 @@
   const BRIDGE_KEY = 'claude-kitty-runner:bridge-url';
   const DEFAULT_BRIDGE = 'http://127.0.0.1:8765';
   const BUTTON_ATTR = 'data-claude-kitty-runner';
+  const CHATGPT = location.hostname === 'chatgpt.com';
+  const BLOCK_SELECTOR = CHATGPT
+    ? 'pre, [data-code-block="true"], [data-markdown-copy="code-block"], .cm-editor'
+    : 'pre';
   // Labels treated as shell code.
   const SHELL_LANGUAGES = new Set([
     'bash', 'sh', 'zsh', 'ksh', 'dash', 'ash', 'fish', 'csh', 'tcsh',
@@ -41,6 +46,10 @@
   ]);
   const MAX_POLL_MS = 30 * 60 * 1000;
   const observerOptions = { childList: true, subtree: true };
+  if (CHATGPT) {
+    observerOptions.characterData = true;
+    observerOptions.attributeFilter = ['class', 'data-language', 'lang', 'data-code-block', 'data-markdown-copy'];
+  }
 
   function bridgeBaseUrl() {
     const value = String(GM_getValue(BRIDGE_KEY, DEFAULT_BRIDGE) || DEFAULT_BRIDGE).trim().replace(/\/+$/, '');
@@ -132,7 +141,7 @@
 
   // Returns the detected language label, or '' when the block carries none.
   function languageFor(pre, code) {
-    const wrapper = pre.closest('[data-language], [lang], [class*="language-"]');
+    const wrapper = (CHATGPT ? code : pre).closest('[data-language], [lang], [class*="language-"]');
     const candidates = [
       attributeLabel(code), classLabel(code),
       attributeLabel(pre), classLabel(pre),
@@ -163,15 +172,46 @@
     return found ? out.join('\n') : text;
   }
 
+  // ChatGPT can render a single fence as a wrapper, a pre and a CodeMirror editor.
+  // Attach one button outside the outermost block. Never include toolbar text.
+  function readBlock(block) {
+    if (!CHATGPT) {
+      const code = block.querySelector('code') || block;
+      return { language: languageFor(block, code), text: code.textContent };
+    }
+    if (block.parentElement?.closest(BLOCK_SELECTOR)) return null;
+    if (!block.closest('[data-message-author-role="assistant"], [data-turn="assistant"], [data-chatgpt-search-unit-key$=":a"]')) return null;
+    if (block.closest('form, #prompt-textarea, [contenteditable="true"], [data-message-author-role="user"]')) return null;
+
+    const content = block.querySelector('.cm-content');
+    const source = block.querySelector('[data-code-block-source="true"]');
+    const code = content || source?.querySelector('code') || source || block.querySelector('code')
+      || (block.matches('pre') && !block.children.length ? block : null);
+    if (!code) return null;
+    const pre = code.closest('pre') || block;
+    const language = languageFor(pre, code) || languageFor(block, block);
+    if (content) {
+      // Virtualized or folded text would run only a fragment of the command.
+      if (content.querySelector('.cm-gap, .cm-line div, .cm-foldPlaceholder')) return null;
+      const lines = Array.from(content.querySelectorAll('.cm-line'), line => line.textContent);
+      return { language, text: lines.join('\n') };
+    }
+    if (!code.querySelector('br')) return { language, text: code.textContent };
+    const copy = code.cloneNode(true);
+    for (const br of copy.querySelectorAll('br')) br.replaceWith('\n');
+    return { language, text: copy.textContent };
+  }
+
   function eligibleCodeBlock(pre) {
     if (!(pre instanceof HTMLElement)) return null;
     if (pre.closest('[data-testid="chat-input"], [data-cds="ChatComposerEditor"]')) return null;
-    const code = pre.querySelector('code') || pre;
-    const label = languageFor(pre, code);
+    const block = readBlock(pre);
+    if (!block) return null;
+    const label = block.language;
     if (!SHELL_LANGUAGES.has(label) && !UNLABELLED_LANGUAGES.has(label)) return null;
-    const command = extractCommand(code.textContent || '', label);
+    const command = extractCommand(block.text, label);
     if (!command.trim()) return null;
-    return { code, language: label || 'unlabelled', command };
+    return { language: label || 'unlabelled', command };
   }
 
   function setButtonStatus(button, text, title, disabled) {
@@ -181,12 +221,8 @@
     button.setAttribute('aria-label', button.title);
   }
 
-  function addButtons(root) {
-    const blocks = [];
-    if (root instanceof HTMLElement && root.matches('pre')) blocks.push(root);
-    if (root && root.querySelectorAll) blocks.push(...root.querySelectorAll('pre'));
-
-    for (const pre of blocks) {
+  function addButtons() {
+    for (const pre of document.querySelectorAll(BLOCK_SELECTOR)) {
       if (!pre.isConnected) continue;
       const sibling = pre.nextElementSibling;
       const existing = sibling && sibling.hasAttribute(BUTTON_ATTR) ? sibling : null;
@@ -208,8 +244,12 @@
       button.setAttribute(BUTTON_ATTR, 'true');
       button.dataset.language = block.language;
       setButtonStatus(button, 'Run in Kitty', 'Execute this shell block in the configured Kitty window.', false);
-      button.addEventListener('click', () => {
-        const current = eligibleCodeBlock(pre);
+      button.addEventListener('click', (event) => {
+        if (CHATGPT && (!event.isTrusted || !button.isConnected)) return;
+        // React may replace the block while leaving our sibling button in place.
+        const target = button.previousElementSibling;
+        if (!target?.matches(BLOCK_SELECTOR)) return;
+        const current = eligibleCodeBlock(target);
         runCommand(button, current ? current.command : '');
       });
       pre.insertAdjacentElement('afterend', button);
@@ -281,8 +321,10 @@
   }
 
   function composerInput() {
-    // Match the narrow Claude composer selectors used by claude-pr-monitor.
-    const selectors = [
+    const selectors = CHATGPT ? [
+      '#prompt-textarea[contenteditable="true"]',
+      'textarea#prompt-textarea, textarea[name="prompt-textarea"]',
+    ] : [
       '[data-cds="ChatComposerEditor"] [data-testid="chat-input"]',
       '[data-cds="ChatComposerEditor"] .ProseMirror[contenteditable="true"]',
     ];
@@ -383,12 +425,12 @@
       }
       if (job.status === 'completed') {
         if (location.pathname + location.search !== originalPath) {
-          setButtonStatus(button, 'Completed (chat changed)', 'Command completed, but Claude navigated to another chat. Output was not inserted. The Runner is free; check the original chat before running another command.', false);
+          setButtonStatus(button, 'Completed (chat changed)', 'Command completed, but you navigated to another chat. Output was not inserted. The Runner is free; check the original chat before running another command.', false);
           return;
         }
         const input = composerInput();
         if (!input) {
-          setButtonStatus(button, 'Completed (composer missing)', 'Command completed, but Claude’s composer was not available. The Runner is free; do not rerun this command.', false);
+          setButtonStatus(button, 'Completed (composer missing)', 'Command completed, but the chat composer was not available. The Runner is free; do not rerun this command.', false);
           return;
         }
         const current = composerText(input);
@@ -443,7 +485,7 @@
   async function runCommand(button, command) {
     if (button.disabled || button.dataset.running === 'true') return;
     if (!command.trim()) {
-      setButtonStatus(button, 'No shell command', 'The code block is currently empty. Wait for Claude to finish generating it, then try again.', false);
+      setButtonStatus(button, 'No shell command', 'Wait for a complete, eligible shell block before trying again.', false);
       return;
     }
     button.dataset.running = 'true';
@@ -484,13 +526,17 @@
     scanQueued = true;
     window.requestAnimationFrame(() => {
       scanQueued = false;
-      addButtons(document);
+      addButtons();
     });
   }
 
-  const observer = new MutationObserver(scheduleScan);
+  const observer = new MutationObserver((changes) => {
+    if (!CHATGPT || changes.some(change => change.type === 'childList'
+      || change.target.parentElement?.closest(BLOCK_SELECTOR)
+      || change.target.matches?.(BLOCK_SELECTOR))) scheduleScan();
+  });
   observer.observe(document.documentElement, observerOptions);
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('urlchange', scheduleScan);
-  addButtons(document);
+  addButtons();
 })();

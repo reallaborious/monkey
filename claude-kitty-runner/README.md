@@ -1,4 +1,6 @@
-# Claude to Kitty Command Runner
+# Kitty Command Runner for Claude and ChatGPT
+
+The same [userscript](../claude-kitty-runner.user.js) works on claude.ai and chatgpt.com. Both sites share one bridge token and one Runner. Review commands before running them and check the output for sensitive data before sending it.
 
 This feature adds a Run in Kitty button to eligible shell code blocks in Claude. One click submits the code once to a dedicated interactive Kitty shell. When the matching completion marker is found, the bridge appends command output and the exit status to the current Claude draft. It never clicks Send.
 
@@ -121,7 +123,13 @@ Never paste that token into chat or repository files.
 
 Install claude-kitty-runner.user.js from this repository. In Violentmonkey's script menu, choose Configure Kitty bridge token. Paste the local token and leave the bridge URL as http://127.0.0.1:8765 unless the port was changed.
 
-This is one-time setup. Normal execution requires exactly one click on Run in Kitty. The result is added to Claude's draft and must be sent manually.
+If you already use the Claude script, update it in place and allow access to `https://chatgpt.com/*`. Keep a single copy enabled. The filename and configuration keys still use `claude`. No bridge update is required.
+
+### Using ChatGPT
+
+Wait for the reply to finish, then click **Run in Kitty** under a shell or unlabelled code block in an assistant reply. The script appends the command, output and exit status to the draft in the same chat. You send the draft manually. If you change chats before the command finishes, the script skips insertion.
+
+To check the setup, ask ChatGPT for a Bash block containing `echo hello`. Leave some text in the composer, click **Run in Kitty** once and verify that your text remains above the result and no message is sent. The script skips CodeMirror blocks with gaps or folded lines to avoid running incomplete commands.
 
 ## 5. API
 
@@ -158,7 +166,7 @@ After setting the existing socket, target window ID, shell integration, service 
 
 Also test multiline input containing quotes and backslashes, sleep 2, and output larger than max_output_bytes. Confirm that the exact command runs in the dedicated window, the matching marker is observed, the exit code and Unicode output are correct, and the result is appended after an existing Claude draft. Verify that Claude's Send button was not activated.
 
-Repository tests mock Kitty and the Claude DOM. They cannot verify the socket, current Kitty window, local shell integration or live Claude composer. A real end-to-end acceptance test must be run on the desktop where Kitty and Firefox are running.
+Repository tests mock Kitty and the Claude and ChatGPT pages. They cannot verify the socket, current Kitty window, local shell integration or live composers. A real end-to-end acceptance test must be run on the desktop where Kitty and Firefox are running.
 
 ## Troubleshooting
 

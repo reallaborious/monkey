@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Claude: Kitty Runner 1.0.3
+// @name         Claude: Kitty Runner 1.0.4
 // @namespace    local.claude.kitty-runner
-// @version      1.0.3
+// @version      1.0.4
 // @description  Runs shell-like and unlabelled code blocks in a configured Kitty window and appends the result to the current Claude or ChatGPT draft.
 // @author       reallaborious
 // @match        https://claude.ai/*
@@ -522,7 +522,8 @@
 
   let scanQueued = false;
   function scheduleScan() {
-    if (scanQueued) return;
+    // Closing the page can deliver one last batch of mutations after teardown.
+    if (scanQueued || !window.document) return;
     scanQueued = true;
     window.requestAnimationFrame(() => {
       scanQueued = false;

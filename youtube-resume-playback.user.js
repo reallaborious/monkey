@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         YouTube: Resume Playback 1.0.0
+// @name         YouTube: Resume Playback 1.0.1
 // @namespace    local.youtube.resume-playback
-// @version      1.0.0
+// @version      1.0.1
 // @description  Per-tab switch: after a reload, session restore or wake from suspend, continues the latest video from YouTube watch history at its saved position, inside its list (this tab's list or Watch later) when possible.
 // @author       reallaborious
 // @match        https://www.youtube.com/*
@@ -258,23 +258,27 @@
     else sync('click');
   }
 
+  // The switch sits in the top bar as a normal flex item, not a floating element,
+  // so it cannot cover buttons that other userscripts float over the page.
   function mount() {
-    if (button || !document.body) return;
-    const box = 'position:fixed;left:12px;z-index:2147483000;font:500 12px Roboto,Arial,sans-serif;color:#fff;';
-    button = document.createElement('button');
-    button.id = 'ytr-switch';
-    button.type = 'button';
-    button.title = 'Auto resume from watch history after reload, restore or wake (this tab)';
-    button.setAttribute('role', 'switch');
-    button.style.cssText = box + 'bottom:12px;padding:6px 12px;border:0;border-radius:16px;cursor:pointer;';
-    button.addEventListener('click', toggle);
-    note = document.createElement('div');
-    note.style.cssText = box + 'bottom:48px;padding:6px 10px;border-radius:6px;background:rgba(0,0,0,.85);display:none;';
-    document.body.append(button, note);
-    document.addEventListener('fullscreenchange', () => {
-      button.style.display = document.fullscreenElement ? 'none' : '';
-    });
-    paint();
+    const bar = document.querySelector('ytd-masthead #end');
+    if (!bar || !document.body) return;
+    if (!button) {
+      button = document.createElement('button');
+      button.id = 'ytr-switch';
+      button.type = 'button';
+      button.title = 'Auto resume from watch history after reload, restore or wake (this tab)';
+      button.setAttribute('role', 'switch');
+      button.style.cssText = 'flex:none;white-space:nowrap;margin-right:8px;padding:6px 12px;border:0;' +
+        'border-radius:16px;cursor:pointer;color:#fff;font:500 12px Roboto,Arial,sans-serif;';
+      button.addEventListener('click', toggle);
+      note = document.createElement('div');
+      note.style.cssText = 'position:fixed;top:64px;right:16px;z-index:2147483000;padding:6px 10px;border-radius:6px;' +
+        'background:rgba(0,0,0,.85);color:#fff;font:500 12px Roboto,Arial,sans-serif;pointer-events:none;display:none;';
+      document.body.append(note);
+      paint();
+    }
+    if (button.parentNode !== bar) bar.prepend(button);
   }
 
   // ---------- triggers ----------

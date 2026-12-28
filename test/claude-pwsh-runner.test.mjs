@@ -103,8 +103,15 @@ test('Windows installer and logon task use the current user without elevation', 
     $before = Get-Content -LiteralPath $token
     ./install.ps1
     if ((Get-Content -LiteralPath $token) -cne $before) { throw 'Token changed' }
-    try { ./service.ps1 Run -ExpectedSid 'S-1-0-0'; throw 'Wrong identity accepted' }
-    catch { if ($_.Exception.Message -notlike '*registered user*') { throw } }
+    $rejected = $false
+    try { & $manager Run -ExpectedSid 'S-1-0-0' }
+    catch {
+      if ($_.Exception.Message -notlike '*registered user*') { throw }
+      $rejected = $true
+    }
+    if (-not $rejected) { throw 'Wrong identity accepted' }
+    # A caught throw as the last statement leaves pwsh -Command with exit code 1.
+    exit 0
   `], { cwd, timeout: 30000, encoding: 'utf8',
     env: { ...process.env, LOCALAPPDATA: dir, CLAUDE_PWSH_RUNNER_HOME: join(dir, 'config') } });
   assert.equal(check.status, 0, check.stderr || String(check.error));

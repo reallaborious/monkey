@@ -31,7 +31,7 @@ const lockup = (id, start, percent) => ({ lockupViewModel: {
 
 // Runs the script on `url` with the given per-tab storage; returns the URL it decided to open.
 async function run(url, stored, routes) {
-  const dom = new JSDOM('<!doctype html><body></body>', {
+  const dom = new JSDOM('<!doctype html><body><ytd-masthead><div id="end"><div id="buttons"></div></div></ytd-masthead></body>', {
     url, runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: new VirtualConsole(),
   });
   const { window } = dom;
@@ -96,6 +96,8 @@ test('the switch turns on per tab and syncs from the home page', async () => {
     path === '/feed/history' ? history([lockup('NEW', 30, 5)]) : panel([]));
   const button = t.window.document.getElementById('ytr-switch');
   assert.equal(button.getAttribute('aria-checked'), 'false');
+  assert.equal(button.parentElement.id, 'end');
+  assert.equal(button.style.position, '');
   button.click();
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(button.getAttribute('aria-checked'), 'true');

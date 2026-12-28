@@ -1,10 +1,10 @@
 #requires -Version 7.0
-# version: 1.0.0
+# version: 1.0.1
 # Manage an opt-in, per-user PowerShell runner with Windows Task Scheduler.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet('Install', 'Start', 'Status', 'Stop', 'Remove', 'Run')]
+    [ValidateSet('Install', 'Definition', 'Start', 'Status', 'Stop', 'Remove', 'Run')]
     [string]$Action,
     [string]$ExpectedSid
 )
@@ -29,14 +29,20 @@ if ($Action -eq 'Run') {
 }
 
 switch ($Action) {
-    'Install' {
+    { $_ -in 'Install', 'Definition' } {
         $pwsh = Join-Path $PSHOME 'pwsh.exe'
         $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" Run -ExpectedSid {1}' -f $PSCommandPath, $sid
         $launch = New-ScheduledTaskAction -Execute $pwsh -Argument $arguments -WorkingDirectory $HOME
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
         $user = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask @task -Action $launch -Principal $user -Trigger $trigger -Settings $settings -Description 'Local PowerShell runner for Claude and ChatGPT. Starts at user sign-in.'
+        $task.Action = $launch
+        $task.Principal = $user
+        $task.Trigger = $trigger
+        $task.Settings = $settings
+        $task.Description = 'Local PowerShell runner for Claude and ChatGPT. Starts at user sign-in.'
+        if ($Action -eq 'Definition') { return $task }
+        Register-ScheduledTask @task
     }
     'Start' { Start-ScheduledTask @task }
     'Status' {

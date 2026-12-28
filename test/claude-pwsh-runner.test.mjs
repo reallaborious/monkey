@@ -82,20 +82,21 @@ test('PowerShell runner enforces authentication, serial execution and result lif
 test('Windows installer and logon task use the current user without elevation', { skip: !windows }, t => {
   const dir = mkdtempSync(join(tmpdir(), 'pwsh install '));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  // Exercise the Windows ScheduledTasks cmdlets, intercept only the actual registration.
+  // Inspect the exact registration arguments without registering anything on the CI host.
   const check = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `
     $ErrorActionPreference = 'Stop'
-    function Register-ScheduledTask {
+    function Assert-RunnerDefinition {
       param($TaskName, $TaskPath, $Action, $Principal, $Trigger, $Settings, $Description)
       $me = [Security.Principal.WindowsIdentity]::GetCurrent()
       if ($Principal.UserId -ne $me.Name -or $Principal.RunLevel -ne 'Limited' -or $Principal.LogonType -ne 'Interactive') { throw 'Principal' }
       if ($Trigger.UserId -ne $me.Name -or $Settings.MultipleInstances -ne 'IgnoreNew') { throw 'Settings' }
       if ($TaskName -ne "Claude-Pwsh-Runner-$($me.User.Value)") { throw 'Wrong task' }
       if ($Action.Execute -ne (Join-Path $PSHOME 'pwsh.exe') -or $Action.Arguments -notlike '*-NoProfile -NonInteractive -File "*service.ps1" Run -ExpectedSid *') { throw 'Action' }
-      $global:checkedTask = $true
     }
-    ./install.ps1 -Service
-    if (-not $global:checkedTask) { throw 'No task created' }
+    ./install.ps1
+    $manager = Join-Path $env:LOCALAPPDATA 'claude-pwsh-runner/service.ps1'
+    $definition = & $manager Definition
+    Assert-RunnerDefinition @definition
     $token = Join-Path $env:CLAUDE_PWSH_RUNNER_HOME token
     $acl = Get-Acl -LiteralPath $token
     if (-not $acl.AreAccessRulesProtected) { throw 'Inherited token access' }

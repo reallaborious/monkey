@@ -46,7 +46,7 @@ The Kitty socket and window ID are no longer configured here. They are recorded
 when you run claude-runner-on inside the Runner window.
 
 Next steps:
-  1. Add the shell commands (bash: ~/.bashrc, zsh: ~/.zshrc) and open a new Kitty window:
+  1. Add the shell commands to ~/.bashrc and open a new Kitty window:
        $INSTALL_DIR/bridge.py --print-shell-snippet >> ~/.bashrc
   2. In the Runner window run: claude-runner-on
   3. Then run:
@@ -55,9 +55,6 @@ Next steps:
        $INSTALL_DIR/bridge.py --config "$CONFIG_DIR/config.json" --show-token
 Optional: set kitten_binary (and kitty_password_file) in config.json.
 
-Commands run through kitty_run.py by default: each one is typed as is into a dedicated
-"claude" window, so that window's history shows the real commands, and every command is
-logged to ~/.claude_commands.log. To go back to the previous wrapper without reinstalling,
-set "runner": "legacy" in config.json and restart the service.
-If Kitty was already running a previous kitty_run.py as a watcher, restart Kitty after an update.
+Commands are typed unchanged into the window where you run claude-runner-on; no window, tab or split is opened.
+Every command is logged to ~/.claude_commands.log.
 EOF

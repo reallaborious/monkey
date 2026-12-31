@@ -11,7 +11,7 @@ const SOURCE = readScript('claude-kitty-runner.user.js');
 const META = parseMeta(SOURCE);
 const TOKEN = 'x'.repeat(64);
 
-function setup({ command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false } = {}) {
+function setup({ chatGPT = false, command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false } = {}) {
   const dom = new JSDOM(
     '<!doctype html><html><head></head><body>'
       + '<main><pre data-language="bash"><code></code></pre>'
@@ -19,11 +19,31 @@ function setup({ command = 'echo hello', python = 'print("no button")', postDela
       + '<div data-cds="ChatComposerEditor"><div data-testid="chat-input" contenteditable="true"><p>Existing draft</p></div></div>'
       + '<button id="send" type="button">Send</button></main>'
       + '</body></html>',
-    { url: 'https://claude.ai/chat/test-chat', runScripts: 'outside-only', pretendToBeVisual: true }
+    { url: chatGPT ? 'https://chatgpt.com/c/test-chat' : 'https://claude.ai/chat/test-chat', runScripts: 'outside-only', pretendToBeVisual: true }
   );
   const { window } = dom;
   window.document.querySelector('pre[data-language="bash"] code').textContent = command;
   window.HTMLElement.prototype.getClientRects = function getClientRects() { return { length: 1 }; };
+
+  // jsdom creates only untrusted clicks. Capture the listener to exercise its trusted path too.
+  const listeners = new WeakMap();
+  if (chatGPT) {
+    const { document, HTMLButtonElement } = window;
+    const addListener = HTMLButtonElement.prototype.addEventListener;
+    HTMLButtonElement.prototype.addEventListener = function (type, listener, options) {
+      if (type === 'click') listeners.set(this, listener);
+      return addListener.call(this, type, listener, options);
+    };
+    const reply = document.createElement('article');
+    reply.dataset.messageAuthorRole = 'assistant';
+    document.querySelector('main').prepend(reply);
+    reply.append(...document.querySelectorAll('pre'));
+    const editor = document.querySelector('[data-testid="chat-input"]');
+    editor.parentElement.removeAttribute('data-cds');
+    editor.removeAttribute('data-testid');
+    editor.id = 'prompt-textarea';
+    editor.className = 'ProseMirror';
+  }
 
   const storage = new Map([
     ['claude-kitty-runner:token', TOKEN],
@@ -77,6 +97,7 @@ function setup({ command = 'echo hello', python = 'print("no button")', postDela
   const button = window.document.querySelector('[data-claude-kitty-runner]');
   return {
     dom, window, button, requests, storage,
+    userClick: (target = button) => listeners.get(target)({ isTrusted: true }),
     runCount: () => runCount,
     getFailureCount: () => getFailureCount,
     sendClicks: () => sendClicks,
@@ -87,7 +108,7 @@ const wait = (window, ms = 40) => new Promise((resolve) => window.setTimeout(res
 
 test('metadata uses the shared Claude icon, scoped match, and required grants', () => {
   assert.equal(META.name[0], `Claude: Kitty Runner ${META.version[0]}`);
-  assert.deepEqual(META.match, ['https://claude.ai/*']);
+  assert.deepEqual(META.match, ['https://claude.ai/*', 'https://chatgpt.com/*']);
   assert.ok(META.grant.includes('GM_xmlhttpRequest'));
   assert.ok(META.grant.includes('GM_getValue'));
   assert.ok(META.grant.includes('GM_setValue'));
@@ -276,4 +297,90 @@ test('sends only the prompt lines of a shell transcript', async () => {
   const post = fixture.requests.find((request) => request.method === 'POST' && request.url.endsWith('/api/run'));
   assert.equal(JSON.parse(post.data).command, 'echo a \\\n  b\npwd');
   fixture.dom.window.close();
+});
+
+test('ChatGPT requires a user click and appends the latest code and result to the draft once', async (t) => {
+  const fixture = setup({ chatGPT: true });
+  const { window, button, requests, userClick } = fixture;
+  t.after(() => window.close());
+  const { document } = window;
+  button.click();
+  assert.equal(requests.length, 0);
+  const pre = document.querySelector('pre');
+  pre.removeAttribute('data-language');
+  pre.innerHTML = '<div>Bash<button>Copy code</button></div><code class="language-bash">echo <span>one</span>\necho two</code>';
+  userClick();
+  userClick();
+  await wait(window, 80);
+  assert.equal(fixture.runCount(), 1);
+  assert.equal(JSON.parse(requests[0].data).command, 'echo one\necho two');
+  assert.match(document.querySelector('#prompt-textarea').textContent, /^Existing draft\n\n--- Kitty command output ---[\s\S]*Linux test-host/);
+  assert.ok(requests.at(-1).url.endsWith('/ack'));
+  assert.equal(fixture.sendClicks(), 0);
+});
+
+test('ChatGPT preserves CodeMirror lines and skips incomplete editors, user turns and drafts', async (t) => {
+  const { window, requests, userClick } = setup({ chatGPT: true });
+  t.after(() => window.close());
+  const { document } = window;
+  document.querySelector('article').outerHTML = `
+    <article data-chatgpt-search-unit-key="1:a">
+      <div data-code-block="true">
+        <button>Copy</button>
+        <pre><div class="cm-editor"><div class="cm-content" data-language="shell">
+          <div class="cm-line"><span>echo</span> hello</div>
+          <div class="cm-line"><br></div>
+          <div class="cm-line">  pwd</div>
+        </div></div></pre>
+      </div>
+      <div class="cm-editor"><div class="cm-content" data-language="bash">
+        <div class="cm-line">partial</div><div class="cm-gap"></div>
+      </div></div>
+      <div class="cm-editor"><div class="cm-content" data-language="bash">
+        <div class="cm-line">partial<div contenteditable="false" style="width:40000px"></div></div>
+      </div></div>
+      <pre><code class="language-python">import os</code></pre>
+      <pre><div data-language="python"><code>import os</code></div></pre>
+      <pre><button>Copy</button></pre>
+      <form><pre><code>draft</code></pre></form>
+    </article>
+    <article data-message-author-role="user"><pre><code>user</code></pre></article>`;
+  await wait(window);
+  const buttons = document.querySelectorAll('[data-claude-kitty-runner]');
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].previousElementSibling.dataset.codeBlock, 'true');
+  userClick(buttons[0]);
+  await wait(window, 80);
+  assert.equal(JSON.parse(requests[0].data).command, 'echo hello\n\n  pwd');
+  document.querySelector('.cm-content').dataset.language = 'python';
+  await wait(window);
+  assert.equal(document.querySelector('[data-claude-kitty-runner]'), null);
+});
+
+test('ChatGPT uses the remounted textarea and preserves line breaks in structured code', async (t) => {
+  const { window, userClick, requests } = setup({ chatGPT: true });
+  t.after(() => window.close());
+  const { document } = window;
+  document.querySelector('article').innerHTML = '<div data-markdown-copy="code-block"><div data-code-block-source="true">pwd<br>ls</div></div>';
+  await wait(window);
+  userClick(document.querySelector('[data-claude-kitty-runner]'));
+  document.querySelector('#prompt-textarea').outerHTML = '<textarea name="prompt-textarea">Draft</textarea>';
+  await wait(window, 80);
+  assert.equal(JSON.parse(requests[0].data).command, 'pwd\nls');
+  assert.match(document.querySelector('textarea').value, /^Draft\n\n--- Kitty command output ---/);
+});
+
+test('ChatGPT never writes to another conversation or an unrelated editor', async (t) => {
+  for (const navigate of [true, false]) {
+    const { window, button, userClick, requests } = setup({ chatGPT: true });
+    t.after(() => window.close());
+    userClick();
+    const editor = window.document.querySelector('#prompt-textarea');
+    if (navigate) window.history.pushState({}, '', '/c/elsewhere');
+    else editor.id = 'unrelated';
+    await wait(window, 80);
+    assert.equal(editor.textContent, 'Existing draft');
+    assert.match(button.textContent, navigate ? /chat changed/ : /composer missing/);
+    assert.ok(!requests.some(request => request.url.endsWith('/ack')));
+  }
 });

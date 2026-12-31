@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         YouTube: Resume Playback 1.0.1
+// @name         YouTube: Resume Playback 1.0.2
 // @namespace    local.youtube.resume-playback
-// @version      1.0.1
+// @version      1.0.2
 // @description  Per-tab switch: after a reload, session restore or wake from suspend, continues the latest video from YouTube watch history at its saved position, inside its list (this tab's list or Watch later) when possible.
 // @author       reallaborious
 // @match        https://www.youtube.com/*
@@ -29,6 +29,8 @@
   const RETRIES = 20;
   const SAME_POSITION_S = 10;
   const FINISHED_PERCENT = 97;
+  const PLAY_TRIES = 30;       // one per second
+  const PLAYING_TICKS = 5;
 
   const log = (...a) => DEBUG && console.log('[YTR]', ...a);
 
@@ -143,6 +145,64 @@
     return null;
   }
 
+  // ---------- playback ----------
+
+  let playTimer = 0;
+  let needsGesture = false; // the browser refused to start the video without a click or key press
+
+  function stopStarting() {
+    clearInterval(playTimer);
+    playTimer = 0;
+  }
+
+  function attemptPlay(video) {
+    const started = video.play();
+    if (!started) return;
+    started.catch((e) => {
+      if (e.name !== 'NotAllowedError') return;
+      needsGesture = true;
+      toast('Autoplay blocked: click or press any key to play', true);
+    });
+  }
+
+  // YouTube may not be ready yet, or may pause the video again while loading,
+  // so keep trying until it has stayed playing for a few seconds.
+  function startPlayback() {
+    stopStarting();
+    let tries = 0;
+    let steady = 0;
+    playTimer = setInterval(() => {
+      const video = mainVideo();
+      if (video && !video.paused) {
+        if (++steady >= PLAYING_TICKS) stopStarting();
+        return;
+      }
+      steady = 0;
+      // Tries in a background tab do not count: browsers can hold media until the tab is shown.
+      if (document.visibilityState !== 'hidden' && ++tries > PLAY_TRIES) stopStarting();
+      else if (video) attemptPlay(video);
+    }, 1000);
+  }
+
+  // A click or key press ends the automatic attempts, so a manual pause is never undone.
+  // If the browser blocked autoplay, this first click or key press starts the video.
+  function onGesture(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey || ['Shift', 'Control', 'Alt', 'Meta', 'Escape', 'Tab'].includes(e.key)) return;
+    stopStarting();
+    const target = e.target instanceof Element ? e.target : document.body;
+    if (!needsGesture || target.closest('#ytr-switch, a, input, textarea, [contenteditable="true"]')) return;
+    const video = mainVideo();
+    if (!video || !video.paused) return;
+    // Keep YouTube's own click and key handlers from pausing the video again.
+    if (target.closest('#movie_player') || e.key === ' ' || e.key === 'k') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    needsGesture = false;
+    if (note) note.style.display = 'none';
+    attemptPlay(video);
+  }
+
   // ---------- sync ----------
 
   let busy = false;
@@ -166,17 +226,11 @@
     }
   }
 
-  function playMainVideo() {
-    const video = mainVideo();
-    if (!video || !video.paused) return;
-    const started = video.play();
-    if (started) started.catch(() => toast('Autoplay blocked by the browser: press play'));
-  }
-
   async function sync(reason) {
     if (busy) return;
     busy = true;
     const run = ++generation;
+    stopStarting();
     let navigating = false;
     log('sync:', reason);
     toast('Reading watch history…');
@@ -212,7 +266,7 @@
     } finally {
       if (run === generation && !navigating) {
         busy = false;
-        playMainVideo();
+        startPlayback();
       }
     }
   }
@@ -223,13 +277,13 @@
   let note = null;
   let noteTimer = 0;
 
-  function toast(text) {
+  function toast(text, sticky) {
     log(text);
     if (!note) return;
     note.textContent = text;
     note.style.display = 'block';
     clearTimeout(noteTimer);
-    noteTimer = setTimeout(() => { note.style.display = 'none'; }, 5000);
+    if (!sticky) noteTimer = setTimeout(() => { note.style.display = 'none'; }, 5000);
   }
 
   function paint() {
@@ -244,6 +298,8 @@
     if (isOn()) {
       store.remove(ON_KEY);
       generation++;
+      stopStarting();
+      needsGesture = false;
       busy = false;
       paint();
       toast('Auto resume off');
@@ -299,7 +355,11 @@
     if (!(e.target instanceof HTMLMediaElement)) return;
     check();
     if (busy) e.target.pause();
+    else if (type === 'playing') needsGesture = false;
   }, true));
+
+  window.addEventListener('click', onGesture, true);
+  window.addEventListener('keydown', onGesture, true);
 
   const arrive = store.get(ARRIVE_KEY);
   store.remove(ARRIVE_KEY);
@@ -307,8 +367,7 @@
   const restored = pageKey() !== null && store.get(LAST_KEY) === pageKey();
 
   if (arrived) {
-    // Give the YouTube player time to start by itself before asking it to play.
-    setTimeout(playMainVideo, 4000);
+    startPlayback();
   } else if (isOn() && restored) {
     sync('load');
   }

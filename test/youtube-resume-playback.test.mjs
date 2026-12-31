@@ -104,3 +104,32 @@ test('the switch turns on per tab and syncs from the home page', async () => {
   assert.equal(t.window.sessionStorage.getItem('ytr:arrive'), '/watch?v=NEW&t=30s');
   t.dom.window.close();
 });
+
+test('blocked autoplay is retried and the first click starts the video', async () => {
+  const dom = new JSDOM('<!doctype html><body><video class="html5-main-video"></video></body>', {
+    url: 'https://www.youtube.com/watch?v=NEW', runScripts: 'outside-only', pretendToBeVisual: true,
+    virtualConsole: new VirtualConsole(),
+  });
+  const { window } = dom;
+  window.sessionStorage.setItem('ytr:on', '1');
+  window.sessionStorage.setItem('ytr:arrive', '/watch?v=NEW&t=5s');
+  let allowed = false;
+  let playing = false;
+  let calls = 0;
+  const proto = window.HTMLMediaElement.prototype;
+  Object.defineProperty(proto, 'paused', { configurable: true, get: () => !playing });
+  proto.play = () => {
+    calls++;
+    if (!allowed) return Promise.reject(Object.assign(new Error('blocked'), { name: 'NotAllowedError' }));
+    playing = true;
+    return Promise.resolve();
+  };
+  window.eval(readScript(SCRIPT));
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  assert.ok(calls >= 2, 'retried');
+  assert.equal(playing, false);
+  allowed = true;
+  window.document.body.click();
+  assert.equal(playing, true);
+  window.close();
+});

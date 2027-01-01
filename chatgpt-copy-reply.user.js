@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         ChatGPT: Copy Reply 1.0.0
+// @name         ChatGPT: Copy Reply 1.0.1
 // @namespace    local.chatgpt.copy-reply
-// @version      1.0.0
-// @description  Adds a small Copy button under every reply in ChatGPT Dot chats. Copies the whole reply as Markdown, only when you click. Sends nothing anywhere.
+// @version      1.0.1
+// @description  Adds a Copy button next to the reaction and reply buttons of every reply in ChatGPT Dot chats. Copies the whole reply as Markdown, only when you click. Sends nothing anywhere.
 // @author       reallaborious
 // @match        https://chatgpt.com/*
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMGEzN2YiLz48cGF0aCBkPSJNMTkgMTVoMjZhNyA3IDAgMCAxIDcgN3YxNmE3IDcgMCAwIDEtNyA3SDMwbC0xMiA5di05YTcgNyAwIDAgMS02LTdWMjJhNyA3IDAgMCAxIDctN1oiIGZpbGw9IiNmZmYiLz48cGF0aCBkPSJNMjIgMjVoMjBNMjIgMzVoMTMiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzEwYTM3ZiIgc3Ryb2tlLXdpZHRoPSI0IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4=
@@ -16,7 +16,8 @@
     'use strict';
 
     const BUBBLE = '.message-bubble';
-    const STACK = '.message-content-stack';
+    const MESSAGE = 'article[data-dot-message="true"]';
+    const ACTIONS = '.message-inline-actions'; // Dot's hover row: reaction, reply
     const BUTTON = 'vm-dot-copy';
 
     // Dot chats live under /dots. The whole site is matched because it navigates without reloads.
@@ -25,7 +26,7 @@
     // ---------- rendered reply -> Markdown ----------
 
     const BLOCK = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DETAILS|DIV|DL|DT|FIGCAPTION|FIGURE|FOOTER|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|SUMMARY|TABLE|UL)$/;
-    const SKIP = 'button, svg, style, script, template, textarea, select, .sr-only, .' + BUTTON;
+    const SKIP = 'button, svg, style, script, template, textarea, select, .sr-only, [data-markdown-copy="exclude"], .' + BUTTON;
     const INLINE_CODE = '[data-markdown-copy="inline-code"], code';
 
     const isCodeBlock = (el) => el.tagName === 'PRE' || el.classList.contains('cm-editor');
@@ -182,16 +183,6 @@
 
     const replyMarkdown = (unit) => outerBubbles(unit).map((b) => blocks(b).join('\n\n')).filter(Boolean).join('\n\n');
 
-    // One unit per message: its content stack, or the bare bubble.
-    function messageUnits() {
-        const units = new Set();
-        document.querySelectorAll(BUBBLE).forEach((bubble) => {
-            if (bubble.parentElement.closest(BUBBLE)) return;
-            units.add(bubble.closest(STACK) || bubble);
-        });
-        return [...units];
-    }
-
     // The closest element that holds more than one message: the conversation column.
     function column(unit, units) {
         for (let el = unit.parentElement; el && el !== document.body; el = el.parentElement) {
@@ -202,8 +193,6 @@
 
     // Your own messages sit on the right of the column, Dot's replies on the left.
     function isOwnMessage(unit, units) {
-        const tagged = unit.closest('[data-message-author-role]');
-        if (tagged) return tagged.getAttribute('data-message-author-role') === 'user';
         const bubble = outerBubbles(unit)[0].getBoundingClientRect();
         const frame = column(unit, units).getBoundingClientRect();
         return bubble.left + bubble.width / 2 > frame.left + frame.width / 2 + 8;
@@ -236,7 +225,8 @@
     function makeButton(unit) {
         const button = document.createElement('button');
         button.type = 'button';
-        button.className = BUTTON;
+        // The native classes give it the size, colors and hover look of its neighbours.
+        button.className = 'button ghost icon-button message-action-button ' + BUTTON;
         show(button, 'copy');
         let timer = 0;
         button.addEventListener('click', (event) => {
@@ -262,23 +252,16 @@
         return button;
     }
 
-    // A stack keeps the button as its last row; a bare bubble gets it right after itself.
-    function place(unit, button) {
-        if (unit.matches(STACK)) {
-            if (button.parentElement !== unit || button.nextElementSibling) unit.appendChild(button);
-        } else if (unit.nextElementSibling !== button) {
-            unit.after(button);
-        }
-    }
-
     function scan() {
-        const units = isDotPage() ? messageUnits() : [];
+        const units = isDotPage()
+            ? [...document.querySelectorAll(MESSAGE)].filter((unit) => outerBubbles(unit).length) : [];
         const wanted = new Set();
         units.forEach((unit) => {
+            const row = unit.querySelector(ACTIONS);
             const size = outerBubbles(unit)[0].getBoundingClientRect();
-            if (!size.width || isOwnMessage(unit, units)) return;
+            if (!row || !size.width || isOwnMessage(unit, units)) return;
             const button = buttons.get(unit) || makeButton(unit);
-            place(unit, button);
+            if (button.parentElement !== row) row.appendChild(button);
             wanted.add(button);
         });
         document.querySelectorAll('.' + BUTTON).forEach((button) => {
@@ -287,13 +270,7 @@
         });
     }
 
-    // currentColor follows the page theme, light or dark.
     GM_addStyle(`
-        .${BUTTON} { display: inline-flex; align-items: center; justify-content: center; align-self: flex-start;
-            flex: 0 0 auto; width: 28px; height: 28px; margin: 2px 0 0; padding: 0; border: 0; border-radius: 8px;
-            background: transparent; color: inherit; opacity: .55; cursor: pointer; }
-        .${BUTTON}:hover, .${BUTTON}:focus-visible, .${BUTTON}[data-state="done"] { opacity: 1;
-            background: color-mix(in srgb, currentColor 10%, transparent); }
         .${BUTTON} svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2;
             stroke-linecap: round; stroke-linejoin: round; }
     `);

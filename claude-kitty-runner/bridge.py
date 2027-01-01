@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Loopback-only bridge between Claude and one explicitly selected Kitty shell."""
+"""Loopback-only bridge between Claude or ChatGPT and explicitly activated Kitty shells."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import hmac
 import json
 import math
@@ -29,14 +32,14 @@ DEFAULT_CONFIG = APP_DIR / "config.json"
 DEFAULT_TOKEN = APP_DIR / "token"
 DEFAULT_PENDING = APP_DIR / "pending.json"
 DEFAULT_ACTIVE = APP_DIR / "active.json"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 MAX_ACKNOWLEDGED_JOB_IDS = 128
 MAX_RETAINED_RESULTS = 64
 # A job in one of these states no longer reserves the Runner.
 TERMINAL_STATUSES = frozenset({"completed", "aborted", "lost", "released"})
 
 SHELL_SNIPPET = """# >>> claude-kitty-runner >>>
-# The bridge runs commands only in the Kitty window where claude-runner-on was run.
+# The bridge runs commands only in Kitty tabs where claude-runner-on was run.
 claude-runner-on() { python3 "$HOME/.local/lib/claude-kitty-runner/bridge.py" --activate --shell-pid "$$"; }
 claude-runner-off() { python3 "$HOME/.local/lib/claude-kitty-runner/bridge.py" --deactivate; }
 claude-runner-status() { python3 "$HOME/.local/lib/claude-kitty-runner/bridge.py" --status; }
@@ -64,6 +67,7 @@ class Job:
     error: str = ""
     error_type: str = ""
     shell_pid: int = 0
+    target: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -216,60 +220,144 @@ def valid_socket_path(value: Any) -> bool:
     return isinstance(value, str) and value.startswith("/") and not value.startswith("unix:")
 
 
-def write_activation(path: Path, window_id: int, socket_path: str, shell_pid: int) -> None:
+def target_id(record: dict[str, Any]) -> str:
+    """Opaque ID of one activated shell. It changes when Kitty reuses a window ID for another shell."""
+    text = "\0".join((record["socket"], str(record["window_id"]), str(record["shell_pid"]), record["shell_start"]))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def activation_lock(path: Path):
+    """Serialise changes to active.json: claude-runner-on may run in two tabs at once."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def kept_activations(path: Path) -> list[dict[str, Any]]:
+    """The records to carry over when active.json is rewritten. A missing or broken file starts afresh."""
+    try:
+        return read_activations(path)
+    except BridgeError:
+        return []
+
+
+def write_activation(path: Path, window_id: int, socket_path: str, shell_pid: int) -> int:
+    """Add or refresh one activated window. Return how many are activated."""
     start = process_start_ticks(shell_pid)
     if start is None:
         raise BridgeError("Shell process " + str(shell_pid) + " does not exist.", "activation_stale", 409)
-    write_json_private(path, {
+    record = {
         "window_id": window_id,
         "socket": socket_path,
         "shell_pid": shell_pid,
         "shell_start": start,
         "activated_at": time.time(),
-    })
+    }
+    with activation_lock(path):
+        others = [item for item in kept_activations(path) if (item["socket"], item["window_id"]) != (socket_path, window_id)]
+        write_json_private(path, {"targets": others + [record]})
+    return len(others) + 1
 
 
-def clear_activation(path: Path) -> bool:
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return False
-    return True
+def clear_activation(path: Path, window: tuple[str, int] | None = None) -> bool:
+    """Forget one window, given as (socket, window ID), or every window. Return whether anything changed."""
+    with activation_lock(path):
+        if window is not None:
+            records = kept_activations(path)
+            remaining = [item for item in records if (item["socket"], item["window_id"]) != window]
+            if len(remaining) == len(records):
+                return False
+            if remaining:
+                write_json_private(path, {"targets": remaining})
+                return True
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
 
 
-def read_activation(path: Path) -> dict[str, Any]:
-    """Return the activation record or raise. Any doubt means not activated."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise BridgeError(
-            "The Runner is not activated. Run claude-runner-on in the target Kitty window.",
-            "not_activated",
-            403,
-        ) from None
-    except (OSError, UnicodeDecodeError) as exc:
-        raise BridgeError("active.json is unreadable; run claude-runner-on again.", "activation_invalid", 403) from exc
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise BridgeError("active.json is not valid JSON; run claude-runner-on again.", "activation_invalid", 403) from exc
+def valid_activation(value: Any) -> bool:
     activated_at = value.get("activated_at") if isinstance(value, dict) else None
-    if (
+    return not (
         not isinstance(value, dict)
         or type(value.get("window_id")) is not int or value["window_id"] <= 0
         or not valid_socket_path(value.get("socket"))
         or type(value.get("shell_pid")) is not int or value["shell_pid"] <= 0
         or not isinstance(value.get("shell_start"), str) or not value["shell_start"]
         or isinstance(activated_at, bool) or not isinstance(activated_at, (int, float))
-    ):
+    )
+
+
+def read_activations(path: Path) -> list[dict[str, Any]]:
+    """Return the activations whose shell still runs, oldest first, or raise. Any doubt means not activated."""
+    not_activated = BridgeError(
+        "The Runner is not activated. Run claude-runner-on in the target Kitty tab.",
+        "not_activated",
+        403,
+    )
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise not_activated from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BridgeError("active.json is unreadable; run claude-runner-on again.", "activation_invalid", 403) from exc
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BridgeError("active.json is not valid JSON; run claude-runner-on again.", "activation_invalid", 403) from exc
+    # Before 1.2.3 the file held a single record.
+    records = value["targets"] if isinstance(value, dict) and "targets" in value else [value]
+    if not isinstance(records, list) or not all(valid_activation(item) for item in records):
         raise BridgeError("active.json is malformed; run claude-runner-on again.", "activation_invalid", 403)
-    if process_start_ticks(value["shell_pid"]) != value["shell_start"]:
+    if not records:
+        raise not_activated
+    live = [item for item in records if process_start_ticks(item["shell_pid"]) == item["shell_start"]]
+    if not live:
         raise BridgeError(
-            "The activated shell has exited. Run claude-runner-on in the target Kitty window.",
+            "The activated shell has exited. Run claude-runner-on in the target Kitty tab.",
             "activation_stale",
             403,
         )
-    return value
+    return live
+
+
+def choose_activation(records: list[dict[str, Any]], target: str | None) -> dict[str, Any]:
+    """The activation a command goes to. Never picks one of several by itself."""
+    if target:
+        for record in records:
+            if target_id(record) == target:
+                return record
+        raise BridgeError("The chosen Kitty tab is no longer activated. Nothing was sent; choose another tab.", "target_missing", 409)
+    if len(records) > 1:
+        raise BridgeError("Several Kitty tabs are activated; choose one. Nothing was sent.", "target_required", 409)
+    return records[0]
+
+
+def shorten(text: str, limit: int = 40, keep_end: bool = False) -> str:
+    text = "".join(char for char in text if char.isprintable()).strip()
+    if len(text) <= limit:
+        return text
+    return "…" + text[1 - limit:] if keep_end else text[:limit - 1] + "…"
+
+
+def target_label(info: dict[str, Any], window_id: int) -> str:
+    """What the drop-down shows, for example "Tab 2: logs — ~/projects (#3)"."""
+    home, cwd = str(Path.home()), info["cwd"]
+    if cwd == home or cwd.startswith(home + os.sep):
+        cwd = "~" + cwd[len(home):]
+    parts = [shorten(info["title"]), shorten(cwd, keep_end=True)]
+    if parts[0] == parts[1]:
+        parts.pop()
+    place = "Tab " + str(info["tab"])
+    if info["os_windows"] > 1:
+        place = "Window " + str(info["os_window"]) + ", tab " + str(info["tab"])
+    return place + ": " + " — ".join(part for part in parts if part) + " (#" + str(window_id) + ")"
 
 
 def kitty_run_script(config: dict[str, Any]) -> Path:
@@ -358,15 +446,35 @@ class KittyClient:
             )
         return completed.stdout.decode("utf-8", errors="replace")
 
-    def _listing(self) -> list[dict[str, Any]]:
+    def _listing(self, timeout: float = 8.0) -> list[Any]:
         try:
-            listing = json.loads(self._run(["ls"], timeout=8))
+            listing = json.loads(self._run(["ls"], timeout=timeout))
         except json.JSONDecodeError as exc:
             raise BridgeError("Kitty ls returned invalid JSON.", "kitty_protocol", 502) from exc
-        return flatten_windows(listing)
+        if not isinstance(listing, list):
+            raise BridgeError("Kitty ls returned an unexpected JSON structure.", "kitty_protocol", 502)
+        return listing
+
+    def describe_windows(self) -> dict[int, dict[str, Any]]:
+        """Every window of this Kitty by ID, with its position and what it shows."""
+        listing = [item for item in self._listing(timeout=4) if isinstance(item, dict)]
+        found: dict[int, dict[str, Any]] = {}
+        for os_index, os_window in enumerate(listing, 1):
+            for tab_index, tab in enumerate(os_window.get("tabs") or [], 1):
+                for window in (tab.get("windows") or []) if isinstance(tab, dict) else []:
+                    if isinstance(window, dict) and type(window.get("id")) is int:
+                        found[window["id"]] = {
+                            "os_window": os_index,
+                            "os_windows": len(listing),
+                            "tab": tab_index,
+                            "title": str(tab.get("title") or ""),
+                            "cwd": str(window.get("cwd") or ""),
+                            "at_prompt": window.get("at_prompt"),
+                        }
+        return found
 
     def resolve_window(self) -> dict[str, Any]:
-        matches = [window for window in self._listing() if str(window.get("id", "")) == str(self.window_id)]
+        matches = [window for window in flatten_windows(self._listing()) if str(window.get("id", "")) == str(self.window_id)]
         if not matches:
             raise BridgeError(
                 "Activated Kitty window ID " + str(self.window_id) + " was not found. No window was selected as a fallback.",
@@ -396,15 +504,20 @@ class BridgeState:
         self.jobs: dict[str, Job] = {}
         # Retain only bounded ACK tombstones, never acknowledged job output.
         self.acknowledged_job_ids: dict[str, None] = {}
-        # The Runner is reserved only while this job is in flight. Finished jobs never reserve it.
-        self.active_job_id: str | None = None
+        # (socket, window ID) -> job in flight. A window is reserved only while its job runs.
+        self.active: dict[tuple[Any, ...], str] = {}
         # Tests inject a fake client; production builds one per job from the activation record.
         self._injected_client = client
         # kitty_run.py processes of in-flight jobs, so a release can stop one.
         self.procs: dict[str, subprocess.Popen] = {}
-        self.pending = self._read_pending()
-        if self.pending:
-            self._recover(self.pending)
+        pending = self._read_pending()
+        if pending:
+            self._recover(pending)
+
+    @property
+    def active_job_id(self) -> str | None:
+        """The oldest job in flight, if any."""
+        return next(iter(self.active.values()), None)
 
     def _client_for(self, socket_path: str, window_id: int) -> KittyClient:
         if self._injected_client is not None:
@@ -413,30 +526,36 @@ class BridgeState:
             raise BridgeError("No Kitty socket is recorded for this job.", "kitty_configuration", 503)
         return KittyClient(self.config, socket_path, window_id)
 
-    def _recover(self, pending: dict[str, Any]) -> None:
-        recovered = Job(
-            job_id=pending["job_id"],
-            marker=pending["marker"],
-            window_id=int(pending["window_id"]),
-            status="running",
-            created_at=float(pending.get("created_at", time.time())),
-        )
+    def _recover(self, pending: list[dict[str, Any]]) -> None:
+        recovered = [
+            Job(
+                job_id=record["job_id"],
+                marker=record["marker"],
+                window_id=record["window_id"],
+                socket=record.get("socket", ""),
+                status="running",
+                created_at=record["created_at"],
+            )
+            for record in pending
+        ]
         with self.lock:
-            self.jobs[recovered.job_id] = recovered
-            self.active_job_id = recovered.job_id
+            for job in recovered:
+                self.jobs[job.job_id] = job
+                self.active[("recovered", job.job_id)] = job.job_id
         # kitty_run.py ran as a child of the old service and is gone with it. The command is never re-sent.
-        self._finish(
-            recovered,
-            "lost",
-            error="The bridge restarted while this command was in flight. It may still be running in your terminal; it was not re-run.",
-            error_type="recovered_after_restart",
-        )
+        for job in recovered:
+            self._finish(
+                job,
+                "lost",
+                error="The bridge restarted while this command was in flight. It may still be running in your terminal; it was not re-run.",
+                error_type="recovered_after_restart",
+            )
 
-    def _read_pending(self) -> dict[str, Any] | None:
+    def _read_pending(self) -> list[dict[str, Any]]:
         try:
             raw = self.pending_path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return None
+            return []
         except (OSError, UnicodeDecodeError) as exc:
             raise BridgeError(
                 "pending.json is unreadable. No command will be accepted. Inspect the file and Runner shell; "
@@ -455,6 +574,19 @@ class BridgeState:
                 500,
             ) from exc
 
+        if isinstance(value, dict) and "jobs" in value:
+            if not isinstance(value["jobs"], list):
+                raise BridgeError(
+                    "pending.json has an invalid job list. No command will be accepted; inspect the Runner shell "
+                    "and use --clear-pending only after confirming it is idle.",
+                    "pending_state",
+                    500,
+                )
+            return [self._valid_pending(item) for item in value["jobs"]]
+        return [self._valid_pending(value)]
+
+    @staticmethod
+    def _valid_pending(value: Any) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise BridgeError(
                 "pending.json must contain a JSON object. No command will be accepted; inspect the Runner shell "
@@ -528,27 +660,38 @@ class BridgeState:
         value["created_at"] = created_at_number
         return value
 
-    def _write_pending(self, job: Job) -> None:
-        write_json_private(self.pending_path, {
-            "job_id": job.job_id,
-            "marker": job.marker,
-            "window_id": job.window_id,
-            "socket": job.socket,
-            "created_at": job.created_at,
-        })
+    def _save_pending(self) -> None:
+        """Record the jobs in flight: random IDs, markers and window IDs, never a command or output."""
+        records = [
+            {
+                "job_id": job.job_id,
+                "marker": job.marker,
+                "window_id": job.window_id,
+                "socket": job.socket,
+                "created_at": job.created_at,
+            }
+            for job in (self.jobs[job_id] for job_id in self.active.values())
+        ]
+        if records:
+            write_json_private(self.pending_path, {"jobs": records})
+            return
+        try:
+            self.pending_path.unlink()
+        except FileNotFoundError:
+            pass
 
-    def _raise_if_busy(self) -> None:
-        if self.active_job_id:
-            active = self.jobs.get(self.active_job_id)
-            status = active.status if active else "unknown"
+    def _raise_if_busy(self, window: tuple[str, int]) -> None:
+        job_id = self.active.get(window)
+        if job_id:
+            job = self.jobs.get(job_id)
             raise BridgeError(
-                "The Claude Runner shell is reserved by job " + self.active_job_id + " (" + status + "). "
-                "If nothing is running, release it: Violentmonkey menu > Release stuck Kitty job, or bridge.py --release.",
+                "That Kitty tab is reserved by job " + job_id + " (" + (job.status if job else "unknown") + "). "
+                "If nothing is running there, release it: Violentmonkey menu > Release stuck Kitty job, or bridge.py --release.",
                 "runner_busy",
                 409,
             )
 
-    def submit(self, command: str) -> Job:
+    def submit(self, command: str, target: str | None = None) -> Job:
         if not isinstance(command, str) or not command.strip():
             raise BridgeError("Command must be a non-empty string.", "invalid_command", 400)
         if "\x00" in command:
@@ -556,26 +699,34 @@ class BridgeState:
         if len(command.encode("utf-8")) > int(self.config["max_command_bytes"]):
             raise BridgeError("Command exceeds max_command_bytes.", "command_too_large", 413)
 
-        # Fail closed unless the Runner shell was explicitly activated and is still alive.
-        activation = read_activation(self.activation_path)
-        # Report a held Runner before probing Kitty: a busy shell is then the expected state.
+        # Fail closed unless the chosen shell was explicitly activated and is still alive.
+        activation = choose_activation(read_activations(self.activation_path), target)
+        window = (activation["socket"], activation["window_id"])
+        chosen = target_id(activation)
+        # Report a held tab before probing Kitty: a busy shell is then the expected state.
         with self.lock:
-            self._raise_if_busy()
-        # Resolve and validate the activated window before reserving or sending anything.
-        client = self._client_for(activation["socket"], activation["window_id"])
-        window_id = int(client.resolve_window()["id"])
+            self._raise_if_busy(window)
+        # Validate the activated window before reserving or sending anything.
+        self._client_for(*window).resolve_window()
         with self.lock:
-            self._raise_if_busy()
-            current = read_activation(self.activation_path)
-            if current["window_id"] != activation["window_id"] or current["socket"] != activation["socket"]:
+            self._raise_if_busy(window)
+            if chosen not in {target_id(item) for item in read_activations(self.activation_path)}:
                 raise BridgeError("Runner activation changed during submission; retry.", "activation_changed", 409)
-            job_id = str(uuid.uuid4())
-            marker = "__CLAUDE_KITTY_DONE_" + secrets.token_hex(16)
-            job = Job(job_id=job_id, marker=marker, window_id=window_id, socket=activation["socket"], shell_pid=activation["shell_pid"])
-            # Persist only a random job ID, marker and window ID, never the command or output.
-            self._write_pending(job)
-            self.jobs[job_id] = job
-            self.active_job_id = job_id
+            job = Job(
+                job_id=str(uuid.uuid4()),
+                marker="__CLAUDE_KITTY_DONE_" + secrets.token_hex(16),
+                window_id=activation["window_id"],
+                socket=activation["socket"],
+                shell_pid=activation["shell_pid"],
+                target=chosen,
+            )
+            self.jobs[job.job_id] = job
+            self.active[window] = job.job_id
+            try:
+                self._save_pending()
+            except OSError:
+                del self.active[window], self.jobs[job.job_id]
+                raise
             self._start_watcher(job, command=command)
             return job
 
@@ -626,15 +777,15 @@ class BridgeState:
             job.error = error
             job.error_type = error_type
             job.updated_at = time.time()
-            if self.active_job_id == job.job_id:
-                self.active_job_id = None
-                # pending.json marks an in-flight job only; a finished job must not survive a restart.
+            held = [window for window, job_id in self.active.items() if job_id == job.job_id]
+            if held:
+                for window in held:
+                    del self.active[window]
+                # pending.json marks in-flight jobs only; a finished job must not survive a restart.
                 try:
-                    self.pending_path.unlink()
-                except FileNotFoundError:
-                    pass
+                    self._save_pending()
                 except OSError as exc:
-                    job.error = (job.error + " " if job.error else "") + "Could not remove pending state: " + str(exc)
+                    job.error = (job.error + " " if job.error else "") + "Could not update pending state: " + str(exc)
             self._purge_results_locked()
             return True
 
@@ -714,28 +865,59 @@ class BridgeState:
                 del self.acknowledged_job_ids[oldest_job_id]
             return True
 
-    def release(self, force: bool) -> str | None:
-        """Release the Runner from an in-flight job. Returns the released job ID, or None if none was held."""
+    def release(self, force: bool, target: str | None = None) -> list[str]:
+        """Release the jobs in flight, or only the chosen tab's. Return the released job IDs."""
         with self.lock:
-            job = self.jobs.get(self.active_job_id) if self.active_job_id else None
-        if job is None:
-            return None
-        # Stopping kitty_run.py frees the Runner. The command itself keeps running in the terminal; the next run is then
-        # refused as "window busy" until it ends. `force` is accepted for older clients and changes nothing.
-        with self.lock:
-            proc = self.procs.get(job.job_id)
-        if proc is not None:
-            proc.terminate()
-        self._finish(job, "released", error="Released manually.", error_type="released")
-        return job.job_id
+            jobs = [self.jobs[job_id] for job_id in self.active.values()]
+            jobs = [job for job in jobs if not target or job.target == target]
+        # Stopping kitty_run.py frees the tab. The command itself keeps running in the terminal; the next run there is
+        # then refused as "window busy" until it ends. `force` is accepted for older clients and changes nothing.
+        for job in jobs:
+            with self.lock:
+                proc = self.procs.get(job.job_id)
+            if proc is not None:
+                proc.terminate()
+            self._finish(job, "released", error="Released manually.", error_type="released")
+        return [job.job_id for job in jobs]
+
+    def targets(self) -> list[dict[str, Any]]:
+        """The activated tabs for the drop-down, in tab order."""
+        try:
+            records = read_activations(self.activation_path)
+        except BridgeError:
+            return []
+        listings: dict[str, dict[int, dict[str, Any]] | None] = {}
+        found = []
+        for record in records:
+            socket_path, window_id = record["socket"], record["window_id"]
+            if socket_path not in listings:
+                try:
+                    listings[socket_path] = self._client_for(socket_path, window_id).describe_windows()
+                except BridgeError:
+                    listings[socket_path] = None
+            listing = listings[socket_path]
+            with self.lock:
+                busy = (socket_path, window_id) in self.active
+            if listing is None:
+                order, label = (socket_path, 0, 0, window_id), "Window #" + str(window_id) + " (Kitty not reachable)"
+            elif window_id in listing:
+                info = listing[window_id]
+                order = (socket_path, info["os_window"], info["tab"], window_id)
+                label = target_label(info, window_id)
+                busy = busy or info["at_prompt"] is False
+            else:
+                continue
+            found.append((order, {"id": target_id(record), "window_id": window_id, "label": label, "busy": busy}))
+        return [item for _order, item in sorted(found, key=lambda pair: pair[0])]
 
     def health(self) -> dict[str, Any]:
         with self.lock:
             self._purge_results_locked()
-            active = self.jobs.get(self.active_job_id) if self.active_job_id else None
+            active = [self.jobs[job_id].as_dict() for job_id in self.active.values()]
             retained = sum(1 for job in self.jobs.values() if job.status in TERMINAL_STATUSES)
             try:
-                activation = {"activated": True, "window_id": read_activation(self.activation_path)["window_id"]}
+                records = read_activations(self.activation_path)
+                activation = {"activated": True, "window_id": records[-1]["window_id"], "targets": len(records)}
             except BridgeError as exc:
                 activation = {"activated": False, "reason": exc.error_type, "message": str(exc)}
             return {
@@ -744,7 +926,8 @@ class BridgeState:
                 "configured": True,
                 "activation": activation,
                 "kitty_window_id": activation.get("window_id"),
-                "active_job": active.as_dict() if active else None,
+                "active_job": active[0] if active else None,
+                "active_jobs": active,
                 "retained_results": retained,
             }
 
@@ -799,6 +982,9 @@ def make_handler(state: BridgeState):
             if self.path == "/api/health":
                 self._reply(200, state.health())
                 return
+            if self.path == "/api/targets":
+                self._reply(200, {"targets": state.targets()})
+                return
             match = re.fullmatch(r"/api/jobs/([0-9a-fA-F-]{36})", self.path)
             if not match:
                 self._reply(404, {"error": "not_found"})
@@ -809,8 +995,8 @@ def make_handler(state: BridgeState):
                 try:
                     pending = state._read_pending()
                 except BridgeError:
-                    pending = None
-                if pending and pending.get("job_id") == job_id:
+                    pending = []
+                if any(record["job_id"] == job_id for record in pending):
                     # A recovered pending record is normally loaded during bridge startup.
                     self._reply(503, {"error": "job_recovery", "message": "Job recovery is still initializing."})
                     return
@@ -842,12 +1028,13 @@ def make_handler(state: BridgeState):
                         payload = json.loads(self.rfile.read(length).decode("utf-8"))
                     if (
                         not isinstance(payload, dict)
-                        or not set(payload) <= {"force"}
+                        or not set(payload) <= {"force", "target"}
                         or not isinstance(payload.get("force", False), bool)
+                        or not isinstance(payload.get("target", ""), str)
                     ):
-                        raise BridgeError("Request body may contain only a boolean force field.", "invalid_request", 400)
-                    released = state.release(bool(payload.get("force", False)))
-                    self._reply(200, {"ok": True, "released": released})
+                        raise BridgeError("Request body may contain only a boolean force and a target.", "invalid_request", 400)
+                    released = state.release(bool(payload.get("force", False)), payload.get("target") or None)
+                    self._reply(200, {"ok": True, "released": ", ".join(released) or None, "released_jobs": released})
                 except BridgeError as exc:
                     self._reply(exc.http_status, {"error": exc.error_type, "message": str(exc)})
                 except (UnicodeDecodeError, json.JSONDecodeError):
@@ -858,13 +1045,17 @@ def make_handler(state: BridgeState):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0 or length > int(state.config["max_command_bytes"]) * 2:
+                if length <= 0 or length > int(state.config["max_command_bytes"]) * 2 + 64:
                     raise BridgeError("Invalid request body size.", "invalid_request", 413)
                 raw = self.rfile.read(length)
                 payload = json.loads(raw.decode("utf-8"))
-                if not isinstance(payload, dict) or set(payload) != {"command"}:
-                    raise BridgeError("Request body must contain only a command field.", "invalid_request", 400)
-                job = state.submit(payload["command"])
+                if (
+                    not isinstance(payload, dict)
+                    or not {"command"} <= set(payload) <= {"command", "target"}
+                    or not isinstance(payload.get("target", ""), str)
+                ):
+                    raise BridgeError("Request body must contain a command and optionally a target.", "invalid_request", 400)
+                job = state.submit(payload["command"], payload.get("target") or None)
                 self._reply(202, {"job_id": job.job_id, "status": job.status})
             except BridgeError as exc:
                 self._reply(exc.http_status, {"error": exc.error_type, "message": str(exc)})
@@ -888,16 +1079,16 @@ def doctor(config_path: Path) -> int:
     script = kitty_run_script(config)
     print("Runner:", str(script) + ("" if script.is_file() else " (NOT FOUND)"))
     try:
-        activation = read_activation(config_path.parent / "active.json")
-        client = KittyClient(config, activation["socket"], activation["window_id"])
-        window = client.resolve_window()
-        print(json.dumps({
-            "ok": True,
-            "socket": activation["socket"],
-            "window_id": int(window["id"]),
-            "shell": shell_name(activation["shell_pid"]),
-            "at_prompt": window.get("at_prompt"),
-        }, indent=2))
+        targets = []
+        for record in read_activations(config_path.parent / "active.json"):
+            window = KittyClient(config, record["socket"], record["window_id"]).resolve_window()
+            targets.append({
+                "socket": record["socket"],
+                "window_id": int(window["id"]),
+                "shell": shell_name(record["shell_pid"]),
+                "at_prompt": window.get("at_prompt"),
+            })
+        print(json.dumps({"ok": True, "targets": targets}, indent=2))
         return 0
     except (BridgeError, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "error": getattr(exc, "error_type", "kitty_protocol"), "message": str(exc)}, indent=2))
@@ -911,7 +1102,7 @@ def activate(config_path: Path, shell_pid: int | None) -> int:
         window_text = os.environ.get("KITTY_WINDOW_ID", "")
         listen = os.environ.get("KITTY_LISTEN_ON", "")
         if not (window_text.isascii() and window_text.isdigit()) or int(window_text) <= 0:
-            raise BridgeError("KITTY_WINDOW_ID is not set. Run this inside the target Kitty window.", "not_in_kitty", 409)
+            raise BridgeError("KITTY_WINDOW_ID is not set. Run this inside the target Kitty tab.", "not_in_kitty", 409)
         if not listen.startswith("unix:/"):
             raise BridgeError("KITTY_LISTEN_ON is not a unix:/ socket. Kitty remote control is not reachable from this shell.", "not_in_kitty", 409)
         socket_path = listen[len("unix:"):]
@@ -920,36 +1111,56 @@ def activate(config_path: Path, shell_pid: int | None) -> int:
         shell = shell_name(pid)
         if shell != "bash":
             raise BridgeError("The Runner needs bash; this shell is " + (shell or "unknown") + ".", "unsupported_shell", 409)
-        write_activation(config_path.parent / "active.json", window_id, socket_path, pid)
+        count = write_activation(config_path.parent / "active.json", window_id, socket_path, pid)
     except (BridgeError, json.JSONDecodeError) as exc:
         print("Activation failed:", str(exc))
         return 1
     print("Runner activated: Kitty window ID " + str(window_id) + " (" + shell + "), shell PID " + str(pid) + ".")
+    print("Activated tabs: " + str(count) + ".")
     print("Socket:", socket_path)
-    print("Deactivate with claude-runner-off. Activation ends when this shell exits.")
+    print("Deactivate this tab with claude-runner-off. Activation ends when this shell exits.")
     return 0
 
 
+def current_window() -> tuple[str, int] | None:
+    """(socket, window ID) of the Kitty window this command runs in, or None outside Kitty."""
+    window_text = os.environ.get("KITTY_WINDOW_ID", "")
+    listen = os.environ.get("KITTY_LISTEN_ON", "")
+    if not (window_text.isascii() and window_text.isdigit()) or not listen.startswith("unix:/"):
+        return None
+    return listen[len("unix:"):], int(window_text)
+
+
 def deactivate(config_path: Path) -> int:
-    if clear_activation(config_path.parent / "active.json"):
-        print("Runner deactivated. A job already in flight is still tracked until it finishes or is released.")
+    """Inside Kitty: deactivate this tab only. Elsewhere: deactivate every tab."""
+    window = current_window()
+    if clear_activation(config_path.parent / "active.json", window):
+        print(("This tab" if window else "Every tab") + " is deactivated. "
+              "A job already in flight is still tracked until it finishes or is released.")
     else:
-        print("Runner was not activated.")
+        print("This tab was not activated." if window else "Runner was not activated.")
     return 0
 
 
 def status(config_path: Path) -> int:
     try:
-        activation = read_activation(config_path.parent / "active.json")
+        records = read_activations(config_path.parent / "active.json")
     except BridgeError as exc:
         print(json.dumps({"activated": False, "reason": exc.error_type, "message": str(exc)}, indent=2))
         return 1
+    here = current_window()
     print(json.dumps({
         "activated": True,
-        "window_id": activation["window_id"],
-        "socket": activation["socket"],
-        "shell_pid": activation["shell_pid"],
-        "activated_at": activation["activated_at"],
+        "targets": [
+            {
+                "window_id": record["window_id"],
+                "socket": record["socket"],
+                "shell_pid": record["shell_pid"],
+                "activated_at": record["activated_at"],
+                "this_tab": (record["socket"], record["window_id"]) == here,
+            }
+            for record in records
+        ],
     }, indent=2))
     return 0
 
@@ -988,10 +1199,10 @@ def main() -> int:
     group.add_argument("--doctor", action="store_true", help="inspect configured Kitty socket and target window")
     group.add_argument("--clear-pending", action="store_true", help="clear a stale uncertain job after verifying the Runner shell is idle")
     group.add_argument("--serve", action="store_true", help="run the HTTP service")
-    group.add_argument("--activate", action="store_true", help="activate the current Kitty window as the Runner (run inside that window)")
-    group.add_argument("--deactivate", action="store_true", help="deactivate the Runner; new commands are refused")
-    group.add_argument("--status", action="store_true", help="show whether the Runner is activated")
-    group.add_argument("--release", action="store_true", help="release a Runner held by an unfinished job (service keeps running)")
+    group.add_argument("--activate", action="store_true", help="activate the current Kitty tab as a Runner (run inside that tab)")
+    group.add_argument("--deactivate", action="store_true", help="deactivate this Kitty tab (outside Kitty: all tabs)")
+    group.add_argument("--status", action="store_true", help="list the activated tabs")
+    group.add_argument("--release", action="store_true", help="release tabs held by unfinished jobs (service keeps running)")
     group.add_argument("--print-shell-snippet", action="store_true", help="print the bash functions for ~/.bashrc")
     parser.add_argument("--shell-pid", type=int, default=None, help="PID of the shell being activated (used with --activate)")
     parser.add_argument("--force", action="store_true", help="accepted for older clients; --release always releases")

@@ -209,14 +209,14 @@ class BridgeTests(unittest.TestCase):
             active = self.activate()
             active.write_text(text, encoding="utf-8")
             with self.assertRaises(bridge.BridgeError) as caught:
-                bridge.read_activation(active)
+                bridge.read_activations(active)
             self.assertEqual(caught.exception.error_type, "activation_invalid")
 
     def test_activation_roundtrip_and_dead_shell_refused_at_write(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "active.json"
             bridge.write_activation(path, 5, "/tmp/kitty-main-1", os.getpid())
-            record = bridge.read_activation(path)
+            [record] = bridge.read_activations(path)
             self.assertEqual((record["window_id"], record["socket"], record["shell_pid"]), (5, "/tmp/kitty-main-1", os.getpid()))
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertTrue(bridge.clear_activation(path))
@@ -350,7 +350,7 @@ class BridgeTests(unittest.TestCase):
         while job.job_id not in state.procs and time.monotonic() < deadline:
             time.sleep(0.02)
         proc = state.procs[job.job_id]
-        self.assertEqual(state.release(False), job.job_id)
+        self.assertEqual(state.release(False), [job.job_id])
         self.assertEqual(state.get_job(job.job_id).status, "released")
         self.assertIsNone(state.active_job_id)
         proc.wait(timeout=3)
@@ -369,6 +369,133 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(state.active_job_id)
         self.assertFalse((self.dir / "pending.json").exists())
         self.assertFalse(self.calls.exists())
+
+    def two_tabs(self, **overrides):
+        """Two activated windows (77 and 88) and a Kitty that lists them as two tabs."""
+        class TwoTabs:
+            def resolve_window(self):
+                return {"id": 0}
+
+            def describe_windows(self):
+                return {
+                    window_id: {"os_window": 1, "os_windows": 1, "tab": tab, "title": title,
+                                "cwd": str(Path.home() / "work"), "at_prompt": True}
+                    for window_id, tab, title in ((88, 2, "logs"), (77, 1, "~/work"))
+                }
+
+        path = self.dir / "active.json"
+        path.unlink()
+        for window_id in (88, 77):
+            bridge.write_activation(path, window_id, "/tmp/fake-kitty.sock", os.getpid())
+        state = bridge.BridgeState(self.config(**overrides), "t" * 64, self.pending, client=TwoTabs())
+        return state, {item["window_id"]: item["id"] for item in state.targets()}
+
+    def test_activating_a_second_tab_keeps_the_first_and_lists_both_in_tab_order(self):
+        state, _ids = self.two_tabs()
+        self.assertEqual([(item["window_id"], item["label"], item["busy"]) for item in state.targets()],
+                         [(77, "Tab 1: ~/work (#77)", False), (88, "Tab 2: logs — ~/work (#88)", False)])
+        path = self.dir / "active.json"
+        self.assertEqual(bridge.write_activation(path, 77, "/tmp/fake-kitty.sock", os.getpid()), 2)  # again: no duplicate
+        self.assertEqual(state.health()["activation"]["targets"], 2)
+
+    def test_with_two_tabs_the_command_goes_only_where_it_was_sent(self):
+        state, ids = self.two_tabs()
+        for target, error in ((None, "target_required"), ("0" * 16, "target_missing")):
+            with self.assertRaises(bridge.BridgeError) as caught:
+                state.submit("echo hi", target)
+            self.assertEqual(caught.exception.error_type, error)
+        self.assertFalse(self.calls.exists())
+        for window_id in (88, 77):
+            job = state.submit("echo hi", ids[window_id])
+            self.wait_for(state, job.job_id)
+            argv = self.last_call()["argv"]
+            self.assertEqual(argv[argv.index("--window") + 1], str(window_id))
+
+    def test_tabs_run_in_parallel_and_each_is_reserved_and_released_on_its_own(self):
+        state, ids = self.two_tabs()
+        go = self.dir / "go"
+        first = state.submit(f"gate {go}", ids[77])
+        second = state.submit("slow", ids[88])
+        with self.assertRaises(bridge.BridgeError) as caught:
+            state.submit("echo again", ids[77])
+        self.assertEqual(caught.exception.error_type, "runner_busy")
+        self.assertEqual([item["busy"] for item in state.targets()], [True, True])
+        records = json.loads(self.pending.read_text(encoding="utf-8"))["jobs"]
+        self.assertEqual({record["job_id"] for record in records}, {first.job_id, second.job_id})
+        self.assertEqual(len(state.health()["active_jobs"]), 2)
+
+        self.assertEqual(state.release(False, ids[88]), [second.job_id])
+        records = json.loads(self.pending.read_text(encoding="utf-8"))["jobs"]
+        self.assertEqual([record["job_id"] for record in records], [first.job_id])
+        go.touch()
+        self.wait_for(state, first.job_id)
+        self.assertEqual(state.active, {})
+        self.assertFalse(self.pending.exists())
+
+    def test_runner_off_in_one_tab_leaves_the_others(self):
+        state, _ids = self.two_tabs()
+        environment = {"KITTY_WINDOW_ID": "77", "KITTY_LISTEN_ON": "unix:/tmp/fake-kitty.sock"}
+        with mock.patch.dict(os.environ, environment), mock.patch("builtins.print"):
+            bridge.deactivate(self.dir / "config.json")
+            bridge.deactivate(self.dir / "config.json")  # a tab that is not activated changes nothing
+        self.assertEqual([item["window_id"] for item in state.targets()], [88])
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch("builtins.print"):
+            bridge.deactivate(self.dir / "config.json")  # outside Kitty: every tab
+        self.assertEqual(state.targets(), [])
+
+    def test_a_record_written_before_the_update_still_works_and_a_closed_tab_disappears(self):
+        state = self.state()  # setUp wrote the single-record format
+        self.assertEqual(self.run_job(state, "echo old").output, "old")
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        path = self.dir / "active.json"
+        [record] = bridge.read_activations(path)
+        bridge.write_json_private(path, {"targets": [record, {**record, "window_id": 88, "shell_pid": dead.pid}]})
+        self.assertEqual([item["window_id"] for item in bridge.read_activations(path)], [77])
+        self.assertEqual(self.run_job(state, "echo still").output, "still")  # one live tab: no choice needed
+
+    def test_restart_with_two_pending_jobs_marks_both_lost(self):
+        records = [{"job_id": f"00000000-0000-4000-8000-00000000000{n}", "marker": "__CLAUDE_KITTY_DONE_" + "e" * 32,
+                    "window_id": n, "created_at": time.time()} for n in (1, 2)]
+        bridge.write_json_private(self.pending, {"jobs": records})
+        state = self.state()
+        self.assertEqual([state.get_job(record["job_id"]).status for record in records], ["lost", "lost"])
+        self.assertFalse(self.pending.exists())
+        bridge.write_json_private(self.pending, {"jobs": [records[0], {"job_id": "x"}]})
+        with self.assertRaises(bridge.BridgeError):
+            self.state()
+
+    def test_http_api_lists_tabs_and_runs_in_the_chosen_one(self):
+        state, ids = self.two_tabs()
+        server = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.make_handler(state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:" + str(server.server_port)
+        headers = {"Authorization": "Bearer " + "t" * 64}
+
+        def call(path, body=None):
+            data = None if body is None else json.dumps(body).encode()
+            with urlopen(Request(base + path, headers=headers, data=data), timeout=2) as response:
+                return json.loads(response.read().decode())
+
+        def refused(path, body):
+            with self.assertRaises(HTTPError) as caught:
+                call(path, body)
+            error = json.loads(caught.exception.read())["error"]
+            caught.exception.close()
+            return error
+
+        try:
+            self.assertEqual([item["window_id"] for item in call("/api/targets")["targets"]], [77, 88])
+            self.assertEqual(refused("/api/run", {"command": "echo hi"}), "target_required")
+            self.assertEqual(refused("/api/run", {"command": "echo hi", "window": 88}), "invalid_request")
+            job_id = call("/api/run", {"command": "echo hi", "target": ids[88]})["job_id"]
+            self.wait_for(state, job_id)
+            self.assertEqual(call("/api/release", {"force": False, "target": ids[88]})["released"], None)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_interpret_handles_a_killed_runner_and_output_limits(self):
         killed = bridge.interpret_kitty_run(-9, b"", b"", 1000)

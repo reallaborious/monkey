@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kitty: Command Runner updater. One command: pull, back up, install, restart the service.
-# version: 1.0.1
+# version: 1.0.2
 # usage: update.sh             update from main once main contains this script, else from the current branch
 #        update.sh BRANCH      update from BRANCH
 #        update.sh --rollback  restore what was installed before the last update that changed something
@@ -47,12 +47,15 @@ from pathlib import Path
 root = Path(sys.argv[1])
 try:
     config = json.loads((root / "config.json").read_text(encoding="utf-8"))
-    socket = json.loads((root / "active.json").read_text(encoding="utf-8"))["socket"]
+    active = json.loads((root / "active.json").read_text(encoding="utf-8"))
+    sockets = {record["socket"] for record in active.get("targets", [active])}
     kitten = shutil.which(config.get("kitten_binary") or "kitten")
     password = config.get("kitty_password_file") or ""
-    command = [kitten, "@", "--to", "unix:" + socket] + (["--password-file", password] if password else [])
-    done = subprocess.run(command + ["close-window", "--match", "var:claude_run=1"], capture_output=True, timeout=20)
-    closed = done.returncode == 0
+    closed = False
+    for socket in sorted(sockets):
+        command = [kitten, "@", "--to", "unix:" + socket] + (["--password-file", password] if password else [])
+        done = subprocess.run(command + ["close-window", "--match", "var:claude_run=1"], capture_output=True, timeout=20)
+        closed = closed or done.returncode == 0
 except Exception:
     closed = False
 if closed:

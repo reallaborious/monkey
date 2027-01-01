@@ -32,7 +32,7 @@ DEFAULT_CONFIG = APP_DIR / "config.json"
 DEFAULT_TOKEN = APP_DIR / "token"
 DEFAULT_PENDING = APP_DIR / "pending.json"
 DEFAULT_ACTIVE = APP_DIR / "active.json"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 MAX_ACKNOWLEDGED_JOB_IDS = 128
 MAX_RETAINED_RESULTS = 64
 # A job in one of these states no longer reserves the Runner.
@@ -88,7 +88,7 @@ class Job:
 def default_config() -> dict[str, Any]:
     return {
         "host": "127.0.0.1",
-        "port": 8765,
+        "port": 18765,
         "kitty_password_file": "",
         "kitten_binary": "kitten",
         "timeout_seconds": 300,

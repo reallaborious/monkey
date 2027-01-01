@@ -55,7 +55,7 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
 
   const storage = new Map([
     ['claude-kitty-runner:token', TOKEN],
-    ['claude-kitty-runner:bridge-url', 'http://127.0.0.1:8765'],
+    ['claude-kitty-runner:bridge-url', 'http://127.0.0.1:18765'],
     ...Object.entries(stored),
   ]);
   const bridge = { targets, runError };
@@ -509,5 +509,23 @@ test('a busy tab is named as such', async () => {
   fixture.userClick();
   await wait(fixture.window, 80);
   assert.equal(fixture.button.textContent, 'Tab busy');
+  fixture.dom.window.close();
+});
+
+test('a stored old default port is moved once', async () => {
+  const old = 'http://127.0.0.1:8765';
+  const fixture = setup({ stored: { 'claude-kitty-runner:bridge-url': old } });
+  await wait(fixture.window);
+  assert.ok(fixture.requests.length > 0);
+  assert.ok(fixture.requests.every((request) => request.url.startsWith('http://127.0.0.1:18765/')));
+  fixture.dom.window.close();
+});
+
+test('the old port entered after the move is kept', async () => {
+  const old = 'http://127.0.0.1:8765';
+  const fixture = setup({ stored: { 'claude-kitty-runner:bridge-url': old, 'claude-kitty-runner:port-18765': true } });
+  await wait(fixture.window);
+  assert.ok(fixture.requests.length > 0);
+  assert.ok(fixture.requests.every((request) => request.url.startsWith(old + '/')));
   fixture.dom.window.close();
 });

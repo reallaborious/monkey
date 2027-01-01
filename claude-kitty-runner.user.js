@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Claude: Kitty Runner 1.0.5
+// @name         Claude: Kitty Runner 1.0.6
 // @namespace    local.claude.kitty-runner
-// @version      1.0.5
+// @version      1.0.6
 // @description  Runs shell-like and unlabelled code blocks in the Kitty tab you choose and appends the result to the current Claude or ChatGPT draft.
 // @author       reallaborious
 // @match        https://claude.ai/*
@@ -23,7 +23,9 @@
   const TOKEN_KEY = 'claude-kitty-runner:token';
   const BRIDGE_KEY = 'claude-kitty-runner:bridge-url';
   const TARGET_KEY = 'claude-kitty-runner:target';
-  const DEFAULT_BRIDGE = 'http://127.0.0.1:8765';
+  const DEFAULT_BRIDGE = 'http://127.0.0.1:18765';
+  const OLD_DEFAULT_BRIDGE = 'http://127.0.0.1:8765';
+  const PORT_MOVED_KEY = 'claude-kitty-runner:port-18765';
   const BUTTON_ATTR = 'data-claude-kitty-runner';
   const CHATGPT = location.hostname === 'chatgpt.com';
   const BLOCK_SELECTOR = CHATGPT
@@ -51,6 +53,12 @@
   if (CHATGPT) {
     observerOptions.characterData = true;
     observerOptions.attributeFilter = ['class', 'data-language', 'lang', 'data-code-block', 'data-markdown-copy'];
+  }
+
+  // 1.0.6 moved the default port. Once, replace a stored old default; a port entered later is kept.
+  if (!GM_getValue(PORT_MOVED_KEY, false)) {
+    if (GM_getValue(BRIDGE_KEY, '') === OLD_DEFAULT_BRIDGE) GM_setValue(BRIDGE_KEY, DEFAULT_BRIDGE);
+    GM_setValue(PORT_MOVED_KEY, true);
   }
 
   function bridgeBaseUrl() {

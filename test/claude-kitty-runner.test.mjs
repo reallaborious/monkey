@@ -11,7 +11,7 @@ const SOURCE = readScript('claude-kitty-runner.user.js');
 const META = parseMeta(SOURCE);
 const TOKEN = 'x'.repeat(64);
 
-function setup({ chatGPT = false, command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false, targets = [], stored = {}, runError = null } = {}) {
+function setup({ chatGPT = false, chatPath = '/c/test-chat', command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false, targets = [], stored = {}, runError = null } = {}) {
   const dom = new JSDOM(
     '<!doctype html><html><head></head><body>'
       + '<main><pre data-language="bash"><code></code></pre>'
@@ -19,7 +19,7 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
       + '<div data-cds="ChatComposerEditor"><div data-testid="chat-input" contenteditable="true"><p>Existing draft</p></div></div>'
       + '<button id="send" type="button">Send</button></main>'
       + '</body></html>',
-    { url: chatGPT ? 'https://chatgpt.com/c/test-chat' : 'https://claude.ai/chat/test-chat', runScripts: 'outside-only', pretendToBeVisual: true }
+    { url: chatGPT ? `https://chatgpt.com${chatPath}` : 'https://claude.ai/chat/test-chat', runScripts: 'outside-only', pretendToBeVisual: true }
   );
   const { window } = dom;
   window.document.querySelector('pre[data-language="bash"] code').textContent = command;
@@ -382,6 +382,96 @@ test('ChatGPT preserves CodeMirror lines and skips incomplete editors, user turn
   assert.equal(document.querySelector('[data-claude-kitty-runner]'), null);
 });
 
+test('ChatGPT recognizes current assistant turn keys and rescans when the reply completes or its role changes', async (t) => {
+  const fixture = setup({ chatGPT: true });
+  const { window } = fixture;
+  t.after(() => window.close());
+  const { document } = window;
+  const shell = '<pre><code class="language-bash"># kitty-runner-render-check</code></pre>';
+  document.querySelector('article').outerHTML = `
+    <section data-talvt-turn-state="streaming">
+      <div id="current-assistant">${shell}</div>
+    </section>
+    <div id="content-search-assistant" data-content-search-unit-key="turn-1:assistant">
+      ${shell}
+      <div id="ordinary-user" data-chatgpt-search-unit-key="turn-1:user">${shell}</div>
+    </div>
+    <div id="format-only" data-markdown-text-style="assistant-message">${shell}</div>`;
+
+  const turn = document.querySelector('#current-assistant');
+  const hasButton = (selector) => !!document.querySelector(selector + ' > [data-claude-kitty-runner]');
+  await wait(window);
+  assert.ok(hasButton('#content-search-assistant'));
+  assert.ok(!hasButton('#ordinary-user'));
+  assert.ok(!hasButton('#format-only'));
+  assert.ok(!hasButton('#current-assistant'));
+
+  turn.setAttribute('data-chatgpt-search-unit-key', 'turn-2:assistant');
+  await wait(window);
+  assert.ok(!hasButton('#current-assistant'));
+
+  turn.parentElement.setAttribute('data-talvt-turn-state', 'complete');
+  await wait(window);
+  assert.ok(hasButton('#current-assistant'));
+
+  turn.setAttribute('data-chatgpt-search-unit-key', 'turn-2:user');
+  await wait(window);
+  assert.ok(!hasButton('#current-assistant'));
+
+  turn.setAttribute('data-chatgpt-search-unit-key', 'turn-2:assistant');
+  await wait(window);
+  assert.ok(hasButton('#current-assistant'));
+  assert.deepEqual(fixture.posted(), []);
+});
+
+test('Dot uses completed code in assistant rows on the Dot route', async (t) => {
+  const fixture = setup({ chatGPT: true, chatPath: '/dots/test-chat' });
+  const { window } = fixture;
+  t.after(() => window.close());
+  const { document } = window;
+  const shell = '<pre><code class="language-bash"># kitty-runner-render-check</code></pre>';
+  document.querySelector('article').outerHTML = `
+    <div class="message-list">
+      <article id="dot-reply" class="message-row" data-dot-message="true" data-is-streaming="true">
+        <div class="message-bubble" data-markdown-text-style="assistant-message">${shell}</div>
+        <pre><code class="language-python"># not a shell block</code></pre>
+        <div class="cm-editor"><div class="cm-content" data-language="bash">
+          <div class="cm-line"># partial</div><div class="cm-gap"></div>
+        </div></div>
+      </article>
+      <article id="dot-user" class="message-row self" data-dot-message="true">
+        <div class="message-bubble" data-markdown-text-style="assistant-message">${shell}</div>
+      </article>
+      <article id="unclassified" class="message-row">${shell}</article>
+    </div>
+    <article class="message-row" data-dot-message="true">${shell}</article>
+    <div data-dot-composer contenteditable="true">${shell}</div>`;
+
+  const buttons = () => document.querySelectorAll('[data-claude-kitty-runner]');
+  await wait(window);
+  assert.equal(buttons().length, 0);
+
+  document.querySelector('#dot-reply').removeAttribute('data-is-streaming');
+  await wait(window);
+  assert.equal(buttons().length, 1);
+  assert.ok(buttons()[0].closest('#dot-reply .message-bubble'));
+
+  document.querySelector('#unclassified').setAttribute('data-dot-message', 'true');
+  await wait(window);
+  assert.equal(buttons().length, 2);
+  assert.ok(buttons()[1].closest('#unclassified'));
+
+  document.querySelector('#unclassified').classList.add('self');
+  await wait(window);
+  assert.equal(buttons().length, 1);
+
+  window.history.pushState({}, '', '/c/test-chat');
+  window.dispatchEvent(new window.PopStateEvent('popstate'));
+  await wait(window);
+  assert.equal(buttons().length, 0);
+  assert.deepEqual(fixture.posted(), []);
+});
+
 test('ChatGPT uses the remounted textarea and preserves line breaks in structured code', async (t) => {
   const { window, userClick, posted } = setup({ chatGPT: true });
   t.after(() => window.close());
@@ -393,6 +483,94 @@ test('ChatGPT uses the remounted textarea and preserves line breaks in structure
   await wait(window, 80);
   assert.equal(posted()[0].command, 'pwd\nls');
   assert.match(document.querySelector('textarea').value, /^Draft\n\n--- Kitty command output ---/);
+});
+
+test('ChatGPT adds completed output to the id-less thread composer', async (t) => {
+  const fixture = setup({
+    chatGPT: true,
+    command: '# kitty-runner-test',
+    result: { output: 'Kitty Runner test successful\nSecond line' },
+  });
+  const { window } = fixture;
+  t.after(() => window.close());
+  const { document } = window;
+  document.querySelector('#prompt-textarea').outerHTML =
+    '<footer><div data-composer-markdown role="textbox" contenteditable="true"><p>Existing draft</p></div></footer>';
+  document.querySelector('footer').insertAdjacentHTML('afterend', `
+    <div data-dot-composer>
+      <div data-composer-markdown role="textbox" contenteditable="true">Dot draft</div>
+    </div>
+    <div inert>
+      <div data-composer-markdown role="textbox" contenteditable="true">Inactive draft</div>
+    </div>`);
+
+  fixture.userClick();
+  await wait(window, 80);
+
+  assert.match(document.querySelector('footer [role="textbox"]').textContent,
+    /^Existing draft\n\n--- Kitty command output ---\nKitty Runner test successful\nSecond line\n--- End command output ---$/);
+  assert.equal(document.querySelector('[data-dot-composer]').textContent.trim(), 'Dot draft');
+  assert.equal(document.querySelector('[inert]').textContent.trim(), 'Inactive draft');
+  assert.equal(fixture.posted().length, 1);
+  assert.equal(fixture.requests.filter((request) => request.url.endsWith('/ack')).length, 1);
+  assert.equal(fixture.sendClicks(), 0);
+});
+
+test('Dot appends literal bridge output to the active composer and leaves it as a draft', async (t) => {
+  const output = 'Kitty Runner test successful\n<tag>';
+  const fixture = setup({
+    chatGPT: true, chatPath: '/dots/test-chat', result: { output },
+  });
+  const { window } = fixture;
+  t.after(() => window.close());
+  const { document } = window;
+  document.querySelector('article').outerHTML = `
+    <div class="message-list"><article class="message-row" data-dot-message="true">
+      <pre><code class="language-bash"># kitty-runner-test</code></pre>
+    </article></div>`;
+  document.querySelector('#prompt-textarea').insertAdjacentHTML('afterend', `
+    <div data-app-shell-active-page="false">
+      <div data-dot-composer><div role="textbox" contenteditable="true">Inactive Dot draft</div></div>
+    </div>
+    <form data-dot-composer>
+      <div role="textbox" contenteditable="true" class="ProseMirror"><p><strong>Existing Dot draft</strong></p></div>
+      <button type="submit">Send</button>
+    </form>`);
+  const form = document.querySelector('form[data-dot-composer]');
+  const input = form.querySelector('[role="textbox"]');
+  let submitted = 0;
+  let clickedSend = 0;
+  const draftInputs = [];
+  input.addEventListener('input', (event) => draftInputs.push(event.data));
+  form.addEventListener('submit', (event) => { event.preventDefault(); submitted++; });
+  form.querySelector('button').addEventListener('click', () => { clickedSend++; });
+
+  await wait(window);
+  fixture.userClick(document.querySelector('[data-claude-kitty-runner]'));
+  await wait(window, 80);
+
+  assert.equal(input.querySelector('strong').textContent, 'Existing Dot draft');
+  assert.equal(input.textContent,
+    'Existing Dot draft\n\n--- Kitty command output ---\n' + output + '\n--- End command output ---');
+  assert.equal(input.querySelector('tag'), null);
+  assert.deepEqual(draftInputs, ['\n\n--- Kitty command output ---\n' + output + '\n--- End command output ---']);
+  assert.equal(document.querySelector('[data-app-shell-active-page="false"] [role="textbox"]').textContent, 'Inactive Dot draft');
+  assert.equal(document.querySelector('#prompt-textarea').textContent, 'Existing draft');
+  assert.deepEqual(fixture.posted(), [{ command: '# kitty-runner-test' }]);
+  const jobRequests = fixture.requests.filter((request) => /\/api\/(?:run|jobs\/)/.test(request.url));
+  assert.deepEqual(jobRequests.map((request) => request.method), ['POST', 'GET', 'POST']);
+  assert.ok(jobRequests.every((request) => request.headers.Authorization === 'Bearer ' + TOKEN));
+  assert.ok(jobRequests[2].url.endsWith('/ack'));
+  assert.equal(submitted, 0);
+  assert.equal(clickedSend, 0);
+
+  // With no active Dot composer, the ordinary ChatGPT editor remains untouched.
+  form.remove();
+  fixture.userClick(document.querySelector('[data-claude-kitty-runner]'));
+  await wait(window, 80);
+  assert.equal(document.querySelector('[data-claude-kitty-runner]').textContent, 'Completed (composer missing)');
+  assert.equal(document.querySelector('#prompt-textarea').textContent, 'Existing draft');
+  assert.equal(fixture.requests.filter((request) => request.url.endsWith('/ack')).length, 1);
 });
 
 test('ChatGPT never writes to another conversation or an unrelated editor', async (t) => {

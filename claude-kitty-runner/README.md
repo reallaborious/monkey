@@ -87,7 +87,7 @@ Edit ~/.config/claude-kitty-runner/config.json (or the XDG config path printed b
 
     {
       "host": "127.0.0.1",
-      "port": 8765,
+      "port": 18765,
       "kitty_password_file": "",
       "kitten_binary": "/usr/bin/kitten",
       "timeout_seconds": 300,
@@ -115,7 +115,7 @@ Never paste that token into chat or repository files.
 
 ## 4. Configure Violentmonkey
 
-Install claude-kitty-runner.user.js from this repository. In Violentmonkey's script menu, choose Configure Kitty bridge token. Paste the local token and leave the bridge URL as http://127.0.0.1:8765 unless the port was changed.
+Install claude-kitty-runner.user.js from this repository. In Violentmonkey's script menu, choose Configure Kitty bridge token. Paste the local token and leave the bridge URL as http://127.0.0.1:18765 unless the port was changed. The default port was 8765 before userscript 1.0.6 and bridge 1.2.4; updating both moves an installation that still uses it.
 
 If you already use the Claude script, update it in place and allow access to `https://chatgpt.com/*`. Keep a single copy enabled. The filename and configuration keys still use `claude`. The tab drop-down needs bridge 1.2.3 or later.
 

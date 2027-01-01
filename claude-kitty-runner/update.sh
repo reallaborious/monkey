@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kitty: Command Runner updater. One command: pull, back up, install, restart the service.
-# version: 1.0.2
+# version: 1.0.3
 # usage: update.sh             update from main once main contains this script, else from the current branch
 #        update.sh BRANCH      update from BRANCH
 #        update.sh --rollback  restore what was installed before the last update that changed something
@@ -26,11 +26,11 @@ installed_version() { sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$LIB/bridge.py" 2>/d
 # Prints "<version> busy|idle", or "down idle" when the bridge does not answer. The token stays out of the process list.
 health() {
   python3 - "$CONFIG_DIR" <<'PY'
-import json, sys, urllib.request
+import json, os, sys, urllib.request
 from pathlib import Path
 root = Path(sys.argv[1])
 try:
-    port = json.loads((root / "config.json").read_text(encoding="utf-8")).get("port", 8765)
+    port = int(os.environ.get("KITTY_UPDATE_PORT") or json.loads((root / "config.json").read_text(encoding="utf-8")).get("port", 18765))
     token = (root / "token").read_text(encoding="ascii").strip()
     request = urllib.request.Request(f"http://127.0.0.1:{port}/api/health", headers={"Authorization": "Bearer " + token})
     data = json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3))
@@ -38,6 +38,12 @@ try:
 except Exception:
     print("down idle")
 PY
+}
+
+# Keep asking the running bridge on its own port after an install or a rollback has changed the configured one.
+remember_port() {
+  KITTY_UPDATE_PORT="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("port", ""))' "$CONFIG_DIR/config.json" 2>/dev/null || true)"
+  export KITTY_UPDATE_PORT
 }
 
 close_claude_window() {
@@ -67,6 +73,7 @@ finish() {
   local want state
   want="$(installed_version)"
   systemctl --user restart "$SERVICE"
+  unset KITTY_UPDATE_PORT  # the new bridge listens on the configured port
   for _ in $(seq 40); do
     state="$(health)"
     if [ "${state% *}" = "$want" ]; then
@@ -111,6 +118,7 @@ update() {
 apply() {
   local old
   old="$(installed_version)"
+  remember_port
   if [ -n "$old" ] && ! { cmp -s "$REPO/claude-kitty-runner/bridge.py" "$LIB/bridge.py" && cmp -s "$REPO/tools/kitty_run.py" "$LIB/kitty_run.py"; }; then
     rm -rf "$BACKUP"
     mkdir -p -m 0700 "$BACKUP"
@@ -125,6 +133,7 @@ apply() {
 
 rollback() {
   [ -d "$BACKUP/lib" ] || die "no backup in $BACKUP."
+  remember_port
   rm -rf "$LIB"
   cp -a "$BACKUP/lib" "$LIB"
   cp -a "$BACKUP/config.json" "$CONFIG_DIR/config.json"

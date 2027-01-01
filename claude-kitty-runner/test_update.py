@@ -90,6 +90,22 @@ class UpdateTests(unittest.TestCase):
         self.update()  # nothing new: the backup must still hold the earlier version
         self.assertIn(f"OK bridge {version} is running.", self.update("--rollback").stdout)
 
+    def test_the_old_default_port_moves_once(self):
+        self.update()
+        installed = self.lib / "bridge.py"
+        installer = str(self.repo / "claude-kitty-runner" / "install.sh")
+
+        def port_after_install(old_default):
+            if old_default:
+                text = installed.read_text(encoding="utf-8")
+                installed.write_text(text.replace('"port": 18765,', '"port": 8765,'), encoding="utf-8")
+            self.config.write_text(json.dumps({"port": 8765}), encoding="utf-8")
+            self.sh("bash", installer)
+            return json.loads(self.config.read_text(encoding="utf-8"))["port"]
+
+        self.assertEqual(port_after_install(old_default=True), 18765)
+        self.assertEqual(port_after_install(old_default=False), 8765)  # chosen after the move: kept
+
     def test_a_dirty_checkout_is_not_touched(self):
         (self.repo / "tools" / "kitty_run.py").write_text("changed\n", encoding="utf-8")
         result = self.update(check=False)

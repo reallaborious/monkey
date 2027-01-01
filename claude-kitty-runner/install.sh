@@ -15,6 +15,22 @@ if [ ! -f "$RUNNER_SOURCE" ]; then
 fi
 
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$UNIT_DIR"
+
+# The default port moved from 8765 to 18765. Rewrite the config only while the installed bridge still has the old
+# default, so a port chosen later is kept. This runs before bridge.py is replaced.
+if grep -qs '^        "port": 8765,$' "$INSTALL_DIR/bridge.py" && [ -f "$CONFIG_DIR/config.json" ]; then
+  python3 - "$CONFIG_DIR/config.json" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+config = json.loads(path.read_text(encoding="utf-8"))
+if config.get("port") == 8765:
+    config["port"] = 18765
+    path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("Bridge port changed from 8765 to 18765.")
+PY
+fi
+
 install -m 0755 "$SOURCE_DIR/bridge.py" "$INSTALL_DIR/bridge.py"
 install -m 0755 "$RUNNER_SOURCE" "$INSTALL_DIR/kitty_run.py"
 install -m 0644 "$SOURCE_DIR/README.md" "$INSTALL_DIR/README.md"

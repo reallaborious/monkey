@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Claude: Kitty Runner 1.0.8
+// @name         Claude: Kitty Runner 1.0.9
 // @namespace    local.claude.kitty-runner
-// @version      1.0.8
+// @version      1.0.9
 // @description  Runs shell-like and unlabelled code blocks in the Kitty tab you choose and appends the result to the current Claude or ChatGPT draft.
 // @author       reallaborious
 // @match        https://claude.ai/*
@@ -299,9 +299,13 @@
     return found ? out.join('\n') : text;
   }
 
+  function isDotConversation() {
+    return CHATGPT && /^\/dots(?:\/|$)/.test(location.pathname);
+  }
+
   function isChatGPTAssistantBlock(block) {
     if (block.closest(CHATGPT_USER) || block.closest(STREAMING)) return false;
-    if (/^\/dots(?:\/|$)/.test(location.pathname)) {
+    if (isDotConversation()) {
       // Dot renders the same Markdown for both sides. Check the message row for authorship.
       return block.closest(DOT_ROW)?.matches('[data-dot-message="true"]:not(.self)') ?? false;
     }
@@ -478,17 +482,26 @@
   }
 
   function composerInput() {
-    const selectors = CHATGPT ? [
+    const dot = isDotConversation();
+    const selectors = dot ? [
+      '[data-dot-composer] [role="textbox"][contenteditable="true"]',
+    ] : CHATGPT ? [
       '#prompt-textarea[contenteditable="true"]',
       'textarea#prompt-textarea, textarea[name="prompt-textarea"]',
+      '[data-composer-markdown][role="textbox"][contenteditable="true"]',
     ] : [
       '[data-cds="ChatComposerEditor"] [data-testid="chat-input"]',
       '[data-cds="ChatComposerEditor"] .ProseMirror[contenteditable="true"]',
     ];
     for (const selector of selectors) {
-      const candidates = [...document.querySelectorAll(selector)].filter((element) =>
-        element instanceof HTMLElement && element.getClientRects().length > 0
-      );
+      const candidates = [...document.querySelectorAll(selector)].filter((element) => {
+        if (!(element instanceof HTMLElement) || !element.getClientRects().length) return false;
+        if (!CHATGPT) return true;
+        if (element.closest('[hidden], [inert], [aria-hidden="true"], [data-app-shell-active-page="false"]')) return false;
+        return dot || !element.closest('[data-dot-composer]');
+      });
+      // A different surface or an ambiguous editor must not receive terminal output.
+      if (CHATGPT && candidates.length > 1) return null;
       if (candidates.length) return candidates[candidates.length - 1];
     }
     return null;

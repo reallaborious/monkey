@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kitty: Command Runner updater. One command: pull, back up, install, restart the service.
-# version: 1.0.3
+# version: 1.0.4
 # usage: update.sh             update from main once main contains this script, else from the current branch
 #        update.sh BRANCH      update from BRANCH
 #        update.sh --rollback  restore what was installed before the last update that changed something
@@ -109,7 +109,11 @@ update() {
     fi
   fi
   git -C "$REPO" fetch -q origin "$branch" || die "branch $branch is not on origin; run: $SELF main"
-  git -C "$REPO" switch -q "$branch" 2>/dev/null || git -C "$REPO" switch -q -c "$branch" FETCH_HEAD
+  if git -C "$REPO" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$REPO" switch -q "$branch" || die "cannot switch to $branch (git says why above); nothing updated."
+  else
+    git -C "$REPO" switch -q -c "$branch" FETCH_HEAD
+  fi
   git -C "$REPO" merge -q --ff-only FETCH_HEAD || die "local $branch has its own commits; nothing updated."
   [ -f "$SELF" ] || die "branch $branch has no updater."
   exec bash "$SELF" --apply  # the freshly pulled version of this script does the rest

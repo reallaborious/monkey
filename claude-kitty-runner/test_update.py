@@ -106,6 +106,17 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(port_after_install(old_default=True), 18765)
         self.assertEqual(port_after_install(old_default=False), 8765)  # chosen after the move: kept
 
+    def test_a_failed_switch_shows_the_reason_from_git(self):
+        self.sh("git", "-C", str(self.repo), "switch", "-q", "-c", "other")
+        self.sh("git", "-C", str(self.repo), "rm", "-q", "claude-kitty-runner/README.md")
+        self.sh("git", "-C", str(self.repo), "commit", "-q", "-m", "without readme")
+        (self.repo / "claude-kitty-runner" / "README.md").write_text("untracked\n", encoding="utf-8")
+        result = self.update("main", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("claude-kitty-runner/README.md", result.stderr)
+        self.assertIn("cannot switch to main", result.stderr)
+        self.assertNotIn("already exists", result.stderr)
+
     def test_a_dirty_checkout_is_not_touched(self):
         (self.repo / "tools" / "kitty_run.py").write_text("changed\n", encoding="utf-8")
         result = self.update(check=False)

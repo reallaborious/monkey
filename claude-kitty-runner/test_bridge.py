@@ -5,7 +5,6 @@ import sys
 import tempfile
 import threading
 import time
-import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,66 +15,63 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bridge
 
 
-FAKE_KITTY_RUN = textwrap.dedent("""
-    import json, os, sys, time
-    args = sys.argv[1:]
-    command = sys.stdin.buffer.read().decode("utf-8")
-    with open(os.environ["FAKE_KITTY_RUN_LOG"], "a", encoding="utf-8") as log:
-        log.write(json.dumps({
-            "argv": args, "command": command,
-            "kitten": os.environ.get("KITTY_RUN_KITTEN"), "password": os.environ.get("KITTY_RUN_PASSWORD_FILE"),
-        }) + "\\n")
-    word = command.split()[0] if command.split() else ""
-    if word == "echo":
-        sys.stdout.write(command.split(None, 1)[1] + "\\n")
-    elif word == "status":      # a command that itself exits with a status that is also a kitty_run failure code
-        sys.stdout.write("bye\\n")
-        sys.exit(int(command.split()[1]))
-    elif word == "cat":
-        sys.stdout.write(command)
-    elif word == "gate":        # finishes when the named file appears
-        while not os.path.exists(command.split()[1]):
-            time.sleep(0.02)
-    elif word == "busy":
-        sys.stderr.write("kitty_run: window busy (a command is running); nothing sent\\n")
-        sys.exit(3)
-    elif word == "locked":
-        sys.stderr.write("kitty_run: another kitty_run is still running (waited 5s); nothing sent\\n")
-        sys.exit(3)
-    elif word == "timeout":
-        sys.stdout.write("partial\\n")
-        sys.stderr.write("kitty_run: no completion after 5s: still running in that terminal\\n")
-        sys.exit(124)
-    elif word == "noresult":
-        sys.stderr.write("kitty_run: the prompt is back but kitty reported no result within 8s; the command may have run\\n")
-        sys.exit(4)
-    elif word == "bad":
-        sys.stderr.write("kitty_run: syntax check failed, not sent: unexpected EOF\\n")
-        sys.exit(2)
-    elif word == "slow":
-        time.sleep(30)
-""")
+class FakeWindow:
+    """One Kitty window. "gate FILE" finishes when FILE appears, "slow" never, "cat ..." prints itself."""
+
+    def __init__(self, kitty, window_id):
+        self.kitty, self.window_id = kitty, window_id
+        self.screen = ["$"]
+        self.gate = None
+
+    def resolve_window(self):
+        return {"id": self.window_id}
+
+    def describe_windows(self):
+        return self.kitty.windows_listed
+
+    def read_lines(self, extent="all"):
+        if self.gate and os.path.exists(self.gate):
+            self.screen, self.gate = self.screen + ["$"], None
+        return list(self.screen)
+
+    def paste(self, command):
+        self.kitty.calls.append((self.window_id, command))
+        words = command.split()
+        self.screen = self.screen[:-1] + ["$ " + line for line in command.split("\n")[:1]] + command.split("\n")[1:]
+        if words[0] == "gate":
+            self.gate = words[1]
+        elif words[0] == "echo":
+            self.screen += [command.split(None, 1)[1], "$"]
+        elif words[0] != "slow":
+            self.screen += ["$"]
 
 
 class FakeKitty:
-    def resolve_window(self):
-        return {"id": 77}
+    def __init__(self):
+        self.calls = []
+        self.windows = {}
+        self.windows_listed = {}
+
+    def client(self, _socket, window_id):
+        return self.windows.setdefault(window_id, FakeWindow(self, window_id))
 
 
 class BridgeTests(unittest.TestCase):
-    """Every command goes through kitty_run.py, here a stand-in script."""
+    """Every command is pasted into a window, here a stand-in."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.dir = Path(self.directory.name)
-        self.script = self.dir / "fake_kitty_run.py"
-        self.script.write_text(FAKE_KITTY_RUN, encoding="utf-8")
-        self.calls = self.dir / "calls.jsonl"
         self.pending = self.dir / "pending.json"
-        patcher = mock.patch.dict(os.environ, {"FAKE_KITTY_RUN_LOG": str(self.calls)})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.log = self.dir / "commands.log"
+        self.kitty = FakeKitty()
+        patches = [mock.patch.dict(os.environ, {"KITTY_RUN_LOG": str(self.log)})] + [
+            mock.patch.object(bridge, name, value)
+            for name, value in (("POLL_SECONDS", 0.01), ("QUIET_SECONDS", 0.03), ("NEW_PROMPT_SECONDS", 0.08))]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.activate()
 
     def activate(self, **overrides):
@@ -92,10 +88,12 @@ class BridgeTests(unittest.TestCase):
         return path
 
     def config(self, **overrides):
-        return {**bridge.default_config(), "kitty_run_path": str(self.script), "timeout_seconds": 5, **overrides}
+        return {**bridge.default_config(), "timeout_seconds": 5, **overrides}
 
     def state(self, **overrides):
-        return bridge.BridgeState(self.config(**overrides), "t" * 64, self.pending, client=FakeKitty())
+        state = bridge.BridgeState(self.config(**overrides), "t" * 64, self.pending)
+        state._client_for = self.kitty.client
+        return state
 
     def wait_for(self, state, job_id, expected="completed", timeout=5):
         deadline = time.monotonic() + timeout
@@ -109,18 +107,13 @@ class BridgeTests(unittest.TestCase):
     def run_job(self, state, command, expected="completed"):
         return self.wait_for(state, state.submit(command).job_id, expected)
 
-    def last_call(self):
-        return json.loads(self.calls.read_text(encoding="utf-8").splitlines()[-1])
-
-    def test_job_runs_in_the_activated_window_and_is_kept_until_acknowledged(self):
+    def test_job_pastes_into_the_activated_window_and_is_kept_until_acknowledged(self):
         state = self.state()
         result = self.run_job(state, "echo hello world")
-        self.assertEqual((result.output, result.exit_code), ("hello world", 0))
-        call = self.last_call()
-        self.assertEqual(call["command"], "echo hello world")
-        self.assertNotIn("echo hello world", " ".join(call["argv"]))  # never in the process list
-        self.assertEqual(call["argv"], ["--to", "unix:/tmp/fake-kitty.sock", "--window", "77",
-                                        "--shell-pid", str(os.getpid()), "--stdin", "-t", "5"])
+        self.assertEqual((result.output, result.exit_code, result.note), ("$ echo hello world\nhello world", None, ""))
+        self.assertEqual(self.kitty.calls, [(77, "echo hello world")])
+        self.assertIn("\tsent\twindow 77\techo hello world\n", self.log.read_text(encoding="utf-8"))
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(state.active_job_id)
         self.assertFalse(self.pending.exists())
         self.assertIs(state.get_job(result.job_id), result)
@@ -133,8 +126,8 @@ class BridgeTests(unittest.TestCase):
             self.assertNotIn(key, bridge.default_config())
         # settings left in an older config.json are ignored, not rejected
         bridge.validate_runtime_config({**bridge.default_config(), "runner": "legacy", "kitty_run_launch": "tab"})
-        with self.assertRaises(bridge.BridgeError):
-            bridge.validate_runtime_config({**bridge.default_config(), "kitty_run_path": 5})
+        self.assertNotIn("kitty_run_path", bridge.default_config())
+        bridge.validate_runtime_config({**bridge.default_config(), "kitty_run_path": 5})
 
     def test_window_selection_is_explicit_and_rejects_missing_or_ambiguous_ids(self):
         class ListingClient(bridge.KittyClient):
@@ -171,7 +164,7 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError) as caught:
             state.submit("echo hi")
         self.assertEqual(caught.exception.error_type, "not_activated")
-        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.kitty.calls, [])
         self.assertFalse(self.pending.exists())
         self.assertIsNone(state.active_job_id)
         self.assertFalse(state.health()["activation"]["activated"])
@@ -182,7 +175,7 @@ class BridgeTests(unittest.TestCase):
         job = state.submit(f"gate {go}")
         bridge.clear_activation(self.dir / "active.json")
         go.touch()
-        self.assertEqual(self.wait_for(state, job.job_id).exit_code, 0)
+        self.assertEqual(self.wait_for(state, job.job_id).note, "")
         self.assertIsNone(state.active_job_id)
 
     def test_stale_or_malformed_activation_is_rejected(self):
@@ -204,7 +197,7 @@ class BridgeTests(unittest.TestCase):
                 with self.assertRaises(bridge.BridgeError) as caught:
                     self.state().submit("echo hi")
                 self.assertEqual(caught.exception.error_type, expected)
-                self.assertFalse(self.calls.exists())
+                self.assertEqual(self.kitty.calls, [])
         for text in ("{not json", "[]"):
             active = self.activate()
             active.write_text(text, encoding="utf-8")
@@ -241,10 +234,14 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("--clear-pending", str(caught.exception))
         self.assertTrue(self.pending.exists())
 
-    def test_nul_in_command_is_rejected_before_sending(self):
-        with self.assertRaises(bridge.BridgeError):
-            self.state().submit("echo before\x00after")
-        self.assertFalse(self.calls.exists())
+    def test_control_characters_empty_and_oversized_commands_are_refused_before_sending(self):
+        for command in ("", " \n", None, "a\x00b", "a\x1b[201~\nrm x", "a\rb", "a\x03", "a\x9bb", "a\ud800"):
+            with self.subTest(command=repr(command)), self.assertRaises(bridge.BridgeError):
+                self.state().submit(command)
+        with self.assertRaises(bridge.BridgeError) as caught:
+            self.state(max_command_bytes=3).submit("echo")
+        self.assertEqual(caught.exception.error_type, "command_too_large")
+        self.assertEqual(self.kitty.calls, [])
 
     def test_acknowledged_job_outputs_are_pruned_with_bounded_ack_history(self):
         state = self.state()
@@ -268,7 +265,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(caught.exception.error_type, "runner_busy")
         go.touch()
         self.wait_for(state, first.job_id)
-        self.assertEqual(len(self.calls.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(len(self.kitty.calls), 1)
 
     def test_http_api_requires_token_and_retains_result_until_ack(self):
         state = self.state()
@@ -289,7 +286,7 @@ class BridgeTests(unittest.TestCase):
             job_id = call("/api/run", data=json.dumps({"command": "echo hello"}).encode(), method="POST")["job_id"]
             self.wait_for(state, job_id)
             result = call("/api/jobs/" + job_id)
-            self.assertEqual((result["output"], result["exit_code"]), ("hello", 0))
+            self.assertEqual((result["output"], result["exit_code"], result["note"]), ("$ echo hello\nhello", None, ""))
             self.assertIsNotNone(state.get_job(job_id))
             self.assertTrue(call("/api/jobs/" + job_id + "/ack", method="POST")["acknowledged"])
             self.assertIsNone(state.get_job(job_id))
@@ -298,63 +295,93 @@ class BridgeTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
-    def test_a_command_status_equal_to_a_runner_failure_code_is_still_the_commands(self):
-        state = self.state()
-        for code in (2, 3, 4, 124):
-            result = self.run_job(state, "status " + str(code))
-            self.assertEqual((result.status, result.exit_code, result.error), ("completed", code, ""))
-            self.assertEqual(result.output, "bye")
-            state.acknowledge(result.job_id)
+    def test_paste_goes_through_stdin_then_enter(self):
+        class Recording(bridge.KittyClient):
+            def __init__(self, fail_at=None):
+                super().__init__(bridge.default_config(), "/tmp/fake-kitty.sock", 77)
+                self.sent, self.fail_at = [], fail_at
 
-    def test_runner_failures_end_in_a_terminal_state_and_free_the_runner(self):
-        state = self.state()
-        expected = {
-            "busy": ("aborted", "shell_busy", ""),
-            "locked": ("aborted", "runner_busy", ""),
-            "timeout": ("lost", "execution_timeout", "partial"),
-            "noresult": ("lost", "no_result", ""),
-            "bad": ("aborted", "runner_failed", ""),
-        }
-        for command, (status, error_type, output) in expected.items():
-            result = self.run_job(state, command, status)
-            self.assertEqual((result.error_type, result.output), (error_type, output), command)
-            self.assertIn("kitty_run:", result.error)
-            self.assertIsNone(result.exit_code)
-            self.assertIsNone(state.active_job_id, command)
+            def _run(self, action_args, input_data=None, timeout=8.0):
+                if len(self.sent) == self.fail_at:
+                    raise bridge.BridgeError("boom", "kitty_communication", 502)
+                self.sent.append((action_args, input_data))
+                return ""
 
-    def test_multiline_command_is_passed_unchanged(self):
+        client = Recording()
+        client.paste("cmd")
+        match = ["send-text", "--match=id:77", "--stdin"]
+        self.assertEqual(client.sent, [(match + ["--bracketed-paste=auto"], b"cmd"), (match, b"\r")])
+        client = Recording()
+        long = "x" + "\u044f" * 3000
+        client.paste(long)
+        pieces = [data for _args, data in client.sent[:-1]]
+        self.assertTrue(len(pieces) > 1 and all(len(piece) <= bridge.SEND_CHUNK_BYTES for piece in pieces))
+        self.assertEqual("".join(piece.decode("utf-8") for piece in pieces), long)
+        for fail_at, command, expected in ((0, "x", "kitty_communication"), (1, "x" * 5000, "send_incomplete"), (1, "x", "send_incomplete")):
+            with self.assertRaises(bridge.BridgeError) as caught:
+                Recording(fail_at).paste(command)
+            self.assertEqual(caught.exception.error_type, expected)
+
+    def test_a_paste_failure_ends_the_job_and_frees_the_tab(self):
         state = self.state()
+        window = self.kitty.client("", 77)
+        for error_type, status in (("kitty_communication", "aborted"), ("send_incomplete", "lost")):
+            with mock.patch.object(window, "paste", side_effect=bridge.BridgeError("boom", error_type, 502)):
+                self.assertEqual(self.run_job(state, "echo x", status).error_type, error_type)
+            self.assertIsNone(state.active_job_id)
+
+    def test_multiline_command_is_pasted_unchanged(self):
         command = "cat <<'EOF'\n# a comment\n\tindented \"quoted\" \\ back\nEOF\n"
-        result = self.run_job(state, command)
-        self.assertEqual(self.last_call()["command"], command)
-        self.assertEqual(result.output, command[:-1])
+        self.run_job(self.state(), command)
+        self.assertEqual(self.kitty.calls, [(77, command[:-1])])
 
-    def test_kitten_and_password_file_reach_the_runner(self):
-        state = self.state(kitten_binary=sys.executable, kitty_password_file="/tmp/pw")
-        self.run_job(state, "echo x")
-        call = self.last_call()
-        self.assertEqual(call["kitten"], shutil_which(sys.executable))
-        self.assertEqual(call["password"], "/tmp/pw")
-
-    def test_missing_script_aborts_without_sending(self):
-        state = self.state(kitty_run_path=str(self.dir / "nowhere.py"))
-        result = self.run_job(state, "echo x", "aborted")
-        self.assertEqual(result.error_type, "runner_unavailable")
-        self.assertFalse(self.calls.exists())
-        self.assertIsNone(state.active_job_id)
-
-    def test_release_stops_the_runner_process_and_frees_the_runner(self):
+    def test_release_stops_waiting_and_frees_the_tab(self):
         state = self.state()
         job = state.submit("slow")
         deadline = time.monotonic() + 3
-        while job.job_id not in state.procs and time.monotonic() < deadline:
-            time.sleep(0.02)
-        proc = state.procs[job.job_id]
+        while job.status != "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(state.release(False), [job.job_id])
         self.assertEqual(state.get_job(job.job_id).status, "released")
         self.assertIsNone(state.active_job_id)
-        proc.wait(timeout=3)
-        self.assertEqual(state.get_job(job.job_id).status, "released")
+        deadline = time.monotonic() + 3
+        while state.stops and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(state.stops, {})
+
+    def test_unfinished_and_oversized_output_is_marked(self):
+        result = self.run_job(self.state(timeout_seconds=0), "slow")
+        self.assertIn("Still running", result.note)
+        result = self.run_job(self.state(max_output_bytes=9), "echo " + "y" * 50)
+        self.assertTrue(result.output_truncated)
+
+    def test_only_new_lines_are_returned_also_when_scrollback_drops_old_ones(self):
+        before = ["a", "b", "c", "d", "$"]
+        self.assertEqual(bridge.new_lines(before, before[:-1] + ["$ x", "y", "$"]), ["$ x", "y", "$"])
+        self.assertEqual(bridge.new_lines(before, ["b", "c", "d", "$ x", "$"]), ["$ x", "$"])
+        self.assertEqual(bridge.new_lines([], ["x"]), ["x"])
+        self.assertIsNone(bridge.new_lines(before, ["$"]))
+        full = ["$ ls", "a", "b"] * 3 + ["$"]  # identical runs fill the scrollback: the text does not change
+        self.assertEqual(bridge.new_lines(full, full, "ls"), ["$ ls", "a", "b", "$"])
+        self.assertEqual(bridge.screen_lines("a  \n\nb\n\n \n"), ["a", "", "b"])
+
+    def test_capture_waits_for_the_prompt_and_handles_a_new_prompt_and_clear(self):
+        def capture(before, *screens):
+            class Window:
+                left = list(screens)
+
+                def read_lines(self, extent="all"):
+                    if extent == "screen":
+                        return ["visible"]
+                    return self.left.pop(0) if len(self.left) > 1 else self.left[0]
+            return bridge.capture_output(Window(), before, 5, 1000, "", threading.Event())
+
+        running = ["h$ sleep 9"]
+        result = capture(["h$"], *[["h$"]] * 3, *[running] * 12, ["h$ sleep 9", "done", "h$"])
+        self.assertEqual((result["output"], result["note"]), ("h$ sleep 9\ndone", ""))
+        self.assertEqual(capture(["~$"], ["~$ cd /tmp", "/tmp$"])["output"], "~$ cd /tmp\n/tmp$")
+        result = capture(["old", "h$"], ["h$"])
+        self.assertEqual((result["output"], bool(result["note"])), ("visible", True))
 
     def test_restart_with_a_pending_job_releases_it_without_running_anything(self):
         bridge.write_json_private(self.dir / "pending.json", {
@@ -368,26 +395,20 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((job.status, job.error_type), ("lost", "recovered_after_restart"))
         self.assertIsNone(state.active_job_id)
         self.assertFalse((self.dir / "pending.json").exists())
-        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.kitty.calls, [])
 
     def two_tabs(self, **overrides):
         """Two activated windows (77 and 88) and a Kitty that lists them as two tabs."""
-        class TwoTabs:
-            def resolve_window(self):
-                return {"id": 0}
-
-            def describe_windows(self):
-                return {
-                    window_id: {"os_window": 1, "os_windows": 1, "tab": tab, "title": title,
-                                "cwd": str(Path.home() / "work"), "at_prompt": True}
-                    for window_id, tab, title in ((88, 2, "logs"), (77, 1, "~/work"))
-                }
-
+        self.kitty.windows_listed = {
+            window_id: {"os_window": 1, "os_windows": 1, "tab": tab, "title": title,
+                        "cwd": str(Path.home() / "work"), "at_prompt": False}  # ssh: not at the local prompt
+            for window_id, tab, title in ((88, 2, "logs"), (77, 1, "~/work"))
+        }
         path = self.dir / "active.json"
         path.unlink()
         for window_id in (88, 77):
             bridge.write_activation(path, window_id, "/tmp/fake-kitty.sock", os.getpid())
-        state = bridge.BridgeState(self.config(**overrides), "t" * 64, self.pending, client=TwoTabs())
+        state = self.state(**overrides)
         return state, {item["window_id"]: item["id"] for item in state.targets()}
 
     def test_activating_a_second_tab_keeps_the_first_and_lists_both_in_tab_order(self):
@@ -404,12 +425,11 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError) as caught:
                 state.submit("echo hi", target)
             self.assertEqual(caught.exception.error_type, error)
-        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.kitty.calls, [])
         for window_id in (88, 77):
             job = state.submit("echo hi", ids[window_id])
             self.wait_for(state, job.job_id)
-            argv = self.last_call()["argv"]
-            self.assertEqual(argv[argv.index("--window") + 1], str(window_id))
+            self.assertEqual(self.kitty.calls[-1], (window_id, "echo hi"))
 
     def test_tabs_run_in_parallel_and_each_is_reserved_and_released_on_its_own(self):
         state, ids = self.two_tabs()
@@ -445,14 +465,14 @@ class BridgeTests(unittest.TestCase):
 
     def test_a_record_written_before_the_update_still_works_and_a_closed_tab_disappears(self):
         state = self.state()  # setUp wrote the single-record format
-        self.assertEqual(self.run_job(state, "echo old").output, "old")
+        self.assertEqual(self.run_job(state, "echo old").output, "$ echo old\nold")
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
         path = self.dir / "active.json"
         [record] = bridge.read_activations(path)
         bridge.write_json_private(path, {"targets": [record, {**record, "window_id": 88, "shell_pid": dead.pid}]})
         self.assertEqual([item["window_id"] for item in bridge.read_activations(path)], [77])
-        self.assertEqual(self.run_job(state, "echo still").output, "still")  # one live tab: no choice needed
+        self.assertEqual(self.run_job(state, "echo still").output, "$ echo still\nstill")  # one live tab: no choice needed
 
     def test_restart_with_two_pending_jobs_marks_both_lost(self):
         records = [{"job_id": f"00000000-0000-4000-8000-00000000000{n}", "marker": "__CLAUDE_KITTY_DONE_" + "e" * 32,
@@ -496,18 +516,6 @@ class BridgeTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
-
-    def test_interpret_handles_a_killed_runner_and_output_limits(self):
-        killed = bridge.interpret_kitty_run(-9, b"", b"", 1000)
-        self.assertEqual((killed["status"], killed["error_type"]), ("lost", "runner_stopped"))
-        big = bridge.interpret_kitty_run(0, ("я" * 1000).encode(), b"", 100)
-        self.assertEqual((big["status"], big["truncated"]), ("completed", True))
-        self.assertEqual(bridge.interpret_kitty_run(0, b"a\n\n", b"", 100)["output"], "a\n")
-
-
-def shutil_which(path):
-    import shutil
-    return shutil.which(path)
 
 
 if __name__ == "__main__":

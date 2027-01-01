@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Claude: Kitty Runner 1.0.6
+// @name         Claude: Kitty Runner 1.0.7
 // @namespace    local.claude.kitty-runner
-// @version      1.0.6
+// @version      1.0.7
 // @description  Runs shell-like and unlabelled code blocks in the Kitty tab you choose and appends the result to the current Claude or ChatGPT draft.
 // @author       reallaborious
 // @match        https://claude.ai/*
@@ -522,16 +522,16 @@
     return true;
   }
 
-  function formatResult(command, result) {
+  function formatResult(result) {
     const output = String(result.output || '');
     const body = output
       ? output + (output.endsWith('\n') ? '' : '\n')
       : '(no output)\n';
+    // The output starts with the prompt and the command, as the terminal showed them.
     return '--- Kitty command output ---\n'
-      + '$ ' + command + '\n'
       + body
-      + 'Exit code: ' + result.exit_code + '\n'
       + (result.output_truncated ? '[Output was truncated by the local bridge limit]\n' : '')
+      + (result.note ? '[' + result.note + ']\n' : '')
       + '--- End command output ---';
   }
 
@@ -541,7 +541,7 @@
     released: 'Released — check Kitty',
   };
 
-  async function pollJob(button, jobId, command, startedAt, originalPath) {
+  async function pollJob(button, jobId, startedAt, originalPath) {
     while (Date.now() - startedAt < MAX_POLL_MS) {
       let job;
       try {
@@ -572,7 +572,7 @@
         }
         const current = composerText(input);
         const separator = current ? (current.endsWith('\n') ? '\n' : '\n\n') : '';
-        const inserted = appendComposerText(input, separator + formatResult(command, job));
+        const inserted = appendComposerText(input, separator + formatResult(job));
         if (!inserted) {
           setButtonStatus(button, 'Completed (not inserted)', 'Command completed, but output could not be inserted. The Runner is free; do not rerun.', false);
           return;
@@ -592,8 +592,7 @@
             await new Promise((resolve) => window.setTimeout(resolve, 1000));
           }
         }
-        const suffix = job.exit_code === 0 ? 'success' : 'exit ' + job.exit_code;
-        setButtonStatus(button, 'Run in Kitty', 'Last command completed: ' + suffix + '. Output was added to the draft; Send was not clicked.', false);
+        setButtonStatus(button, 'Run in Kitty', 'Output was added to the draft; Send was not clicked.', false);
         return;
       }
       if (TERMINAL_LABELS[job.status]) {
@@ -612,7 +611,7 @@
       if (job.status === 'uncertain') {
         setButtonStatus(button, 'Execution uncertain…', job.error || 'Do not retry until the Runner shell is checked.', true);
       } else {
-        setButtonStatus(button, 'Running in Kitty…', 'Waiting for Kitty’s unique completion marker.', true);
+        setButtonStatus(button, 'Running in Kitty…', 'Waiting for the terminal output to settle.', true);
       }
       await new Promise((resolve) => window.setTimeout(resolve, 600));
     }
@@ -642,8 +641,8 @@
         error.uncertain = true;
         throw error;
       }
-      setButtonStatus(button, 'Running in Kitty…', 'Command was sent once. Waiting for its completion marker.', true);
-      await pollJob(button, response.job_id, command, startedAt, originalPath);
+      setButtonStatus(button, 'Running in Kitty…', 'Command was submitted once. Waiting for its output.', true);
+      await pollJob(button, response.job_id, startedAt, originalPath);
     } catch (error) {
       const uncertain = submitted || !!(error && error.uncertain);
       let label = uncertain ? 'Execution outcome uncertain — check Kitty' : 'Kitty runner error';

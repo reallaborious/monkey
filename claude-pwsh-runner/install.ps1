@@ -1,5 +1,8 @@
 #requires -Version 7.0
-# Installs runner.ps1 for the current user. Does not edit the PowerShell profile and does not start anything.
+# version: 1.0.1
+# Installing the logon task is opt-in. Never edit the profile.
+param([switch]$Service)
+if ($Service -and -not $IsWindows) { throw 'The logon task requires Windows.' }
 $ErrorActionPreference = 'Stop'
 
 $source = $PSScriptRoot
@@ -11,8 +14,17 @@ Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $installDir 
 $installed = Join-Path $installDir 'runner.ps1'
 if ($IsWindows) { Unblock-File -LiteralPath $installed }   # a zip/browser download carries the Zone.Identifier mark
 
+$manager = Join-Path $installDir 'service.ps1'
+Copy-Item -LiteralPath (Join-Path $source 'service.ps1') -Destination $installDir -Force
+if ($IsWindows) { Unblock-File -LiteralPath $manager }
 . $installed
 $configDir = Initialize-ClaudeRunner
+
+if ($Service) {
+    & $manager Install
+    Write-Host "Registered at sign-in. To start now, run: & '$manager' Start"
+    return
+}
 
 @"
 Runner installed: $installed
@@ -23,6 +35,6 @@ No profile was edited and nothing was started.
 Next steps:
   1. Add this line to your pwsh profile (run:  notepad `$PROFILE  ), then open a new pwsh window:
        . "$installed"
-  2. In the window that should run Claude's commands:  claude-runner-on
+  2. In the window that should run commands:  claude-runner-on
   3. In another window:  claude-runner-token   (paste it into Violentmonkey: "Configure pwsh runner token")
 "@ | Write-Host

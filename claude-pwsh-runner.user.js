@@ -1,10 +1,12 @@
 // ==UserScript==
-// @name         Claude: Pwsh Runner 1.0.0
+// @name         Claude: Pwsh Runner 1.0.1
 // @namespace    local.claude.pwsh-runner
-// @version      1.0.0
-// @description  Runs eligible PowerShell code blocks in the dedicated pwsh Runner window (Windows) and appends the result to Claude's composer.
+// @version      1.0.1
+// @description  Runs PowerShell blocks in the local Windows runner and appends results to Claude or ChatGPT drafts.
 // @author       reallaborious
 // @match        https://claude.ai/*
+// @match        https://chatgpt.com/*
+// @inject-into  content
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiNkOTc3NTciLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjM0IiByPSIxNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjQiLz48cGF0aCBkPSJNMzIgMjR2MTBsNyA1IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PHBhdGggZD0iTTI3IDEyaDEwIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PC9zdmc+
 // @run-at       document-idle
 // @grant        GM_getValue
@@ -23,10 +25,18 @@
   const BRIDGE_KEY = 'claude-pwsh-runner:bridge-url';
   const DEFAULT_BRIDGE = 'http://127.0.0.1:8766';
   const BUTTON_ATTR = 'data-claude-pwsh-runner';
+  const CHATGPT = location.hostname === 'chatgpt.com';
+  const BLOCK_SELECTOR = CHATGPT
+    ? 'pre, [data-code-block="true"], [data-markdown-copy="code-block"], .cm-editor'
+    : 'pre';
   const SUPPORTED_LANGUAGES = new Set(['powershell', 'pwsh', 'ps1']);
   const MAX_POLL_MS = 30 * 60 * 1000;
   const RECONNECT_LIMIT = 20; // consecutive transport failures (about 20 s) before the runner is declared unreachable
   const observerOptions = { childList: true, subtree: true };
+  if (CHATGPT) {
+    observerOptions.characterData = true;
+    observerOptions.attributeFilter = ['class', 'data-language', 'lang', 'data-code-block', 'data-markdown-copy'];
+  }
 
   function bridgeBaseUrl() {
     const value = String(GM_getValue(BRIDGE_KEY, DEFAULT_BRIDGE) || DEFAULT_BRIDGE).trim().replace(/\/+$/, '');
@@ -88,7 +98,7 @@
   );
 
   function languageFor(pre, code) {
-    const wrapper = pre.closest('[data-language], [lang], [class*="language-"]');
+    const wrapper = code.closest('[data-language], [lang], [class*="language-"]');
     const values = [
       code && code.getAttribute('data-language'),
       code && code.getAttribute('lang'),
@@ -105,15 +115,38 @@
     return match ? match[1] : '';
   }
 
+  function readBlock(block) {
+    if (block.parentElement?.closest(BLOCK_SELECTOR)) return null;
+    if (CHATGPT && !block.closest('[data-message-author-role="assistant"], [data-turn="assistant"], [data-chatgpt-search-unit-key$=":a"]')) return null;
+    if (block.closest('form, #prompt-textarea, [contenteditable="true"], [data-message-author-role="user"]')) return null;
+
+    const content = block.querySelector('.cm-content');
+    const source = block.querySelector('[data-code-block-source="true"]');
+    const code = content || source?.querySelector('code') || source || block.querySelector('code')
+      || (block.matches('pre') && !block.querySelector('button') ? block : null);
+    if (!code) return null;
+    const pre = code.closest('pre') || block;
+    const language = languageFor(pre, code) || languageFor(block, block);
+    if (content) {
+      // Virtualized or folded text would run only a fragment of the command.
+      if (content.querySelector('.cm-gap, .cm-line div, .cm-foldPlaceholder')) return null;
+      const lines = Array.from(content.querySelectorAll('.cm-line'), line => line.textContent);
+      return { language, text: lines.join('\n') };
+    }
+    if (!code.querySelector('br')) return { language, text: code.textContent };
+    const copy = code.cloneNode(true);
+    for (const br of copy.querySelectorAll('br')) br.replaceWith('\n');
+    return { language, text: copy.textContent };
+  }
+
   function eligibleCodeBlock(pre) {
     if (!(pre instanceof HTMLElement)) return null;
     if (pre.closest('[data-testid="chat-input"], [data-cds="ChatComposerEditor"]')) return null;
-    const code = pre.querySelector('code') || pre;
-    const language = languageFor(pre, code);
-    if (!SUPPORTED_LANGUAGES.has(language)) return null;
-    const command = code.textContent || '';
-    if (!command.trim()) return null;
-    return { code, language };
+    const block = readBlock(pre);
+    if (!block) return null;
+    const label = block.language;
+    if (!SUPPORTED_LANGUAGES.has(label) || !block.text.trim()) return null;
+    return { language: label, command: block.text };
   }
 
   function setButtonStatus(button, text, title, disabled) {
@@ -123,24 +156,37 @@
     button.setAttribute('aria-label', button.title);
   }
 
-  function addButtons(root) {
-    const blocks = [];
-    if (root instanceof HTMLElement && root.matches('pre')) blocks.push(root);
-    if (root && root.querySelectorAll) blocks.push(...root.querySelectorAll('pre'));
-
-    for (const pre of blocks) {
-      if (!pre.isConnected || pre.hasAttribute('data-claude-pwsh-runner-scanned') || pre.nextElementSibling?.hasAttribute(BUTTON_ATTR)) continue;
+  function addButtons() {
+    for (const pre of document.querySelectorAll(BLOCK_SELECTOR)) {
+      if (!pre.isConnected) continue;
+      const sibling = pre.nextElementSibling;
+      const existing = sibling && sibling.hasAttribute(BUTTON_ATTR) ? sibling : null;
       const block = eligibleCodeBlock(pre);
-      if (!block) continue;
-      pre.setAttribute('data-claude-pwsh-runner-scanned', 'true');
+
+      if (!block) {
+        // Block became ineligible (e.g. language label arrived while streaming).
+        if (existing && existing.dataset.running !== 'true') existing.remove();
+        continue;
+      }
+      if (existing) {
+        existing.dataset.language = block.language;
+        continue;
+      }
 
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'claude-pwsh-runner-button';
       button.setAttribute(BUTTON_ATTR, 'true');
       button.dataset.language = block.language;
-      setButtonStatus(button, 'Run in pwsh', 'Execute this PowerShell block in the dedicated pwsh Runner window.', false);
-      button.addEventListener('click', () => runCommand(button, block.code.textContent || ''));
+      setButtonStatus(button, 'Run in pwsh', 'Execute this PowerShell block in the local pwsh runner.', false);
+      button.addEventListener('click', (event) => {
+        if (!event.isTrusted || event.detail > 1 || !button.isConnected) return;
+        // React may replace the block while leaving our sibling button in place.
+        const target = button.previousElementSibling;
+        if (!target?.matches(BLOCK_SELECTOR)) return;
+        const current = eligibleCodeBlock(target);
+        if (current) runCommand(button, current.command);
+      });
       pre.insertAdjacentElement('afterend', button);
     }
   }
@@ -177,7 +223,7 @@
           resolve(payload);
         },
         onerror: () => {
-          const error = new Error('Cannot connect to the pwsh runner. Run claude-runner-on in the Runner window.');
+          const error = new Error('Cannot connect to the pwsh runner. Check the Windows task or start claude-runner-on.');
           error.uncertain = options.method === 'POST' && options.url.endsWith('/api/run');
           error.status = 0;
           reject(error);
@@ -200,6 +246,7 @@
       method,
       url,
       headers: { Authorization: 'Bearer ' + token },
+      redirect: 'error',
       timeout: 15000,
     };
     if (body !== undefined) {
@@ -210,8 +257,10 @@
   }
 
   function composerInput() {
-    // Same narrow Claude composer selectors as claude-pr-monitor and claude-kitty-runner.
-    const selectors = [
+    const selectors = CHATGPT ? [
+      '#prompt-textarea[contenteditable="true"]',
+      'textarea#prompt-textarea, textarea[name="prompt-textarea"]',
+    ] : [
       '[data-cds="ChatComposerEditor"] [data-testid="chat-input"]',
       '[data-cds="ChatComposerEditor"] .ProseMirror[contenteditable="true"]',
     ];
@@ -312,12 +361,12 @@
       }
       if (job.status === 'completed') {
         if (location.pathname + location.search !== originalPath) {
-          setButtonStatus(button, 'Completed (chat changed)', 'Command completed, but Claude navigated to another chat. Output was not inserted. The Runner is free; check the original chat before running another command.', false);
+          setButtonStatus(button, 'Completed (chat changed)', 'Command completed, but you navigated to another chat. Output was not inserted. The Runner is free; check the original chat before running another command.', false);
           return;
         }
         const input = composerInput();
         if (!input) {
-          setButtonStatus(button, 'Completed (composer missing)', 'Command completed, but Claude’s composer was not available. The Runner is free; do not rerun this command.', false);
+          setButtonStatus(button, 'Completed (composer missing)', 'Command completed, but the chat composer was not available. The Runner is free; do not rerun this command.', false);
           return;
         }
         const current = composerText(input);
@@ -363,7 +412,7 @@
   async function runCommand(button, command) {
     if (button.disabled || button.dataset.running === 'true') return;
     if (!command.trim()) {
-      setButtonStatus(button, 'No PowerShell command', 'The code block is currently empty. Wait for Claude to finish generating it, then try again.', false);
+      setButtonStatus(button, 'No PowerShell command', 'The code block is currently empty. Wait for the response to finish generating it, then try again.', false);
       return;
     }
     button.dataset.running = 'true';
@@ -399,17 +448,22 @@
 
   let scanQueued = false;
   function scheduleScan() {
-    if (scanQueued) return;
+    // Closing the page can deliver one last batch of mutations after teardown.
+    if (scanQueued || !window.document) return;
     scanQueued = true;
     window.requestAnimationFrame(() => {
       scanQueued = false;
-      addButtons(document);
+      addButtons();
     });
   }
 
-  const observer = new MutationObserver(scheduleScan);
+  const observer = new MutationObserver((changes) => {
+    if (!CHATGPT || changes.some(change => change.type === 'childList'
+      || change.target.parentElement?.closest(BLOCK_SELECTOR)
+      || change.target.matches?.(BLOCK_SELECTOR))) scheduleScan();
+  });
   observer.observe(document.documentElement, observerOptions);
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('urlchange', scheduleScan);
-  addButtons(document);
+  addButtons();
 })();

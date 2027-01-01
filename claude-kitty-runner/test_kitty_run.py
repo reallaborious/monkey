@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -224,6 +225,62 @@ class WatcherTests(unittest.TestCase):
             self.assertIn(kitty_run.HOOK, window.user_vars)  # that command reported
             kitty_run.on_cmd_startstop(None, window, {"is_start": False})
             self.assertNotIn(kitty_run.HOOK, window.user_vars)  # this one did not
+
+
+class SeveralWindowTests(unittest.TestCase):
+    """Two tabs must not share a lock or an output file."""
+
+    def test_a_key_names_the_window_and_its_kitty(self):
+        keys = {kitty_run.window_key(address, window) for address in ("unix:/a", "unix:/b") for window in (1, 2)}
+        self.assertEqual(len(keys), 4)
+
+    def test_the_lock_holds_one_window_and_leaves_the_others_free(self):
+        hold = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('k', sys.argv[1]); k = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(k); k.LOG = sys.argv[2]\n"
+                "k.take_lock(0, 'first'); print('held', flush=True); sys.stdin.read()\n")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(kitty_run, "LOG", os.path.join(directory, "log")):
+            other = subprocess.Popen([sys.executable, "-c", hold, str(SCRIPT), kitty_run.LOG],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(other.stdout.readline(), "held\n")
+                os.close(kitty_run.take_lock(0, "second"))
+                status, message = message_of(lambda: kitty_run.take_lock(0.2, "first"))
+                self.assertEqual(status, 3)
+                self.assertIn("another kitty_run", message)
+            finally:
+                other.communicate("")
+
+    def test_the_output_copy_is_per_window_and_removed_once_printed(self):
+        made, printed = [], []
+        with tempfile.TemporaryDirectory() as directory:
+            log = os.path.join(directory, "log")
+            out = f"{log}.out.{kitty_run.window_key('unix:/k', 4)}"
+            window = terminal(**{kitty_run.HOOK: "100", kitty_run.OUT: out})
+            Path(out).write_text("result\n", encoding="utf-8")
+            with mock.patch.object(kitty_run, "LOG", log), \
+                    mock.patch.object(sys, "argv", ["kitty_run.py", "--window", "4", "--to", "unix:/k", "echo hi"]), \
+                    mock.patch.object(kitty_run, "setup", lambda to: None), \
+                    mock.patch.object(kitty_run, "kitten", lambda *args, **kw: made.append(args) or ""), \
+                    mock.patch.object(kitty_run, "find_window", lambda window_id: window), \
+                    mock.patch.object(kitty_run, "run", lambda *args: (0, "", window)), \
+                    mock.patch.object(kitty_run, "emit", printed.append):
+                with self.assertRaises(SystemExit) as stop:
+                    kitty_run.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual(printed, [b"result\n"])
+            self.assertEqual(made[0][-1], out)
+            self.assertEqual(made[-1], ("set-user-vars", "--match=id:4", kitty_run.OUT))
+            self.assertFalse(os.path.exists(out))
+
+    def test_your_own_commands_are_not_stored_and_keep_the_hook(self):
+        window = WatcherTests.Window(WatcherTests.Watchers())
+        window.user_vars[kitty_run.HOOK] = "100"
+        for _ in range(2):  # no run is waiting: OUT is not set
+            kitty_run.on_set_user_var(None, window, {"key": kitty_run.RC, "value": "0"})
+            kitty_run.on_cmd_startstop(None, window, {"is_start": False})
+        self.assertEqual(window.user_vars, {kitty_run.HOOK: "100"})
 
 
 class SetupAndArgumentTests(unittest.TestCase):

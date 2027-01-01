@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Claude: Kitty Runner 1.0.4
+// @name         Claude: Kitty Runner 1.0.5
 // @namespace    local.claude.kitty-runner
-// @version      1.0.4
-// @description  Runs shell-like and unlabelled code blocks in a configured Kitty window and appends the result to the current Claude or ChatGPT draft.
+// @version      1.0.5
+// @description  Runs shell-like and unlabelled code blocks in the Kitty tab you choose and appends the result to the current Claude or ChatGPT draft.
 // @author       reallaborious
 // @match        https://claude.ai/*
 // @match        https://chatgpt.com/*
@@ -22,6 +22,7 @@
   const LOG = '[claude-kitty-runner]';
   const TOKEN_KEY = 'claude-kitty-runner:token';
   const BRIDGE_KEY = 'claude-kitty-runner:bridge-url';
+  const TARGET_KEY = 'claude-kitty-runner:target';
   const DEFAULT_BRIDGE = 'http://127.0.0.1:8765';
   const BUTTON_ATTR = 'data-claude-kitty-runner';
   const CHATGPT = location.hostname === 'chatgpt.com';
@@ -45,6 +46,7 @@
     '', 'none', 'text', 'txt', 'plain', 'plaintext', 'nohighlight', 'no-highlight', 'unknown', 'undefined',
   ]);
   const MAX_POLL_MS = 30 * 60 * 1000;
+  const TARGETS_MAX_AGE_MS = 1000;
   const observerOptions = { childList: true, subtree: true };
   if (CHATGPT) {
     observerOptions.characterData = true;
@@ -72,6 +74,7 @@
       return;
     }
     GM_setValue(TOKEN_KEY, value);
+    targetsSupported = true;
     const currentUrl = String(GM_getValue(BRIDGE_KEY, DEFAULT_BRIDGE) || DEFAULT_BRIDGE);
     const url = window.prompt('Local bridge URL (loopback only).', currentUrl);
     if (url !== null) {
@@ -82,16 +85,20 @@
       }
       GM_setValue(BRIDGE_KEY, normalized);
     }
+    refreshTargets(true);
   }
 
   // Releases a Runner held by an unfinished job. The bridge refuses while a program is still
   // running in the Kitty window; a forced release needs an explicit confirmation here.
   async function releaseRunner(force) {
+    // With several tabs, release only the job of the tab chosen in the list.
+    const target = targets.length > 1 && targets.some((item) => item.id === selectedTarget) ? selectedTarget : '';
     try {
-      const result = await authenticatedRequest('POST', '/api/release', { force: !!force });
+      const result = await authenticatedRequest('POST', '/api/release', target ? { force: !!force, target } : { force: !!force });
       window.alert(result.released
         ? 'Released job ' + result.released + '. The Runner is free.'
-        : 'No job was holding the Runner.');
+        : target ? 'No job was holding the chosen tab.' : 'No job was holding the Runner.');
+      refreshTargets(true);
     } catch (error) {
       if (!force && error && error.code === 'shell_busy') {
         if (window.confirm(String(error.message) + '\n\nForce release anyway?')) {
@@ -116,7 +123,108 @@
     + 'color:var(--text-100,inherit);font:inherit;font-size:12px;line-height:1.4;cursor:pointer;}'
     + '.claude-kitty-runner-button:hover:not(:disabled){background:var(--bg-100,rgba(128,128,128,.12));}'
     + '.claude-kitty-runner-button:disabled{opacity:.7;cursor:progress;}'
+    + '.claude-kitty-runner-target{display:inline-block;margin:6px 0 10px 6px;max-width:100%;vertical-align:middle;}'
   );
+
+  // ---- Choosing the Kitty tab ----
+  const pickers = new WeakMap(); // Run button -> { host, select }
+  let targets = []; // activated tabs, as the bridge lists them
+  let selectedTarget = String(GM_getValue(TARGET_KEY, '') || '');
+  let targetsSupported = true; // false for a bridge older than 1.2.3
+  let targetsRequest = null;
+  let targetsAskedAt = 0;
+
+  // A list is shown when there is a choice, or when the tab chosen earlier is gone: never switch tabs silently.
+  function needsChoice() {
+    return targets.length > 1
+      || (targets.length === 1 && selectedTarget !== '' && targets[0].id !== selectedTarget);
+  }
+
+  function refreshTargets(force) {
+    if (targetsRequest) return targetsRequest;
+    if (!force && Date.now() - targetsAskedAt < TARGETS_MAX_AGE_MS) return Promise.resolve();
+    let request;
+    try {
+      request = authenticatedRequest('GET', '/api/targets');
+    } catch (_error) {
+      return Promise.resolve(); // no token yet: clicking Run says so
+    }
+    targetsAskedAt = Date.now();
+    targetsRequest = request.then((result) => {
+      targetsSupported = true;
+      targets = (Array.isArray(result.targets) ? result.targets : [])
+        .filter((item) => item && typeof item.id === 'string' && item.id);
+      renderPickers();
+    }).catch((error) => {
+      if (error && error.status === 404) {
+        targetsSupported = false;
+        targets = [];
+        renderPickers();
+      }
+    }).finally(() => { targetsRequest = null; });
+    return targetsRequest;
+  }
+
+  function createPicker(button) {
+    const host = document.createElement('span');
+    host.className = 'claude-kitty-runner-target';
+    host.style.display = 'none';
+    // A closed shadow root keeps tab titles and folder names out of the page's DOM.
+    const root = host.attachShadow({ mode: 'closed' });
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', 'Kitty tab');
+    select.title = 'Kitty tab that runs this command';
+    select.style.cssText = 'max-width:100%;padding:5px 6px;border:1px solid rgba(128,128,128,.45);border-radius:7px;'
+      + 'background:Canvas;color:CanvasText;font:12px/1.4 system-ui,sans-serif;cursor:pointer;';
+    select.addEventListener('change', () => {
+      selectedTarget = select.value;
+      GM_setValue(TARGET_KEY, selectedTarget);
+      for (const other of document.querySelectorAll('[' + BUTTON_ATTR + ']')) {
+        if (other.dataset.needsTarget === 'true') resetButton(other);
+      }
+      renderPickers();
+    });
+    root.append(select);
+    host.addEventListener('pointerenter', () => { refreshTargets(); });
+    pickers.set(button, { host, select });
+    return host;
+  }
+
+  function renderPicker(button) {
+    const picker = pickers.get(button);
+    // A running button keeps showing the tab it runs in.
+    if (!picker || button.dataset.running === 'true') return;
+    const { host, select } = picker;
+    const chosen = targets.some((item) => item.id === selectedTarget) ? selectedTarget : '';
+    const choices = chosen ? targets : [{ id: '', label: 'Choose Kitty tab…' }, ...targets];
+    const signature = JSON.stringify(choices.map((item) => [item.id, item.label, !!item.busy]));
+    // Rebuild only on a change, so that an open list is not disturbed.
+    if (select.dataset.signature !== signature) {
+      select.replaceChildren(...choices.map((item) => {
+        const option = document.createElement('option');
+        option.value = item.id;
+        option.textContent = String(item.label || item.id) + (item.busy ? ' (busy)' : '');
+        return option;
+      }));
+      select.dataset.signature = signature;
+    }
+    select.value = chosen;
+    host.style.display = needsChoice() ? 'inline-block' : 'none';
+  }
+
+  function renderPickers() {
+    for (const button of document.querySelectorAll('[' + BUTTON_ATTR + ']')) renderPicker(button);
+  }
+
+  function resetButton(button) {
+    delete button.dataset.needsTarget;
+    setButtonStatus(button, 'Run in Kitty', 'Execute this shell block in the chosen Kitty tab.', false);
+  }
+
+  function askForTarget(button) {
+    button.dataset.needsTarget = 'true';
+    setButtonStatus(button, 'Choose a Kitty tab', 'Nothing was sent. Pick the tab in the list, then click again.', false);
+  }
 
   function classLabel(element) {
     if (!element || typeof element.className !== 'string') return '';
@@ -222,6 +330,7 @@
   }
 
   function addButtons() {
+    let added = false;
     for (const pre of document.querySelectorAll(BLOCK_SELECTOR)) {
       if (!pre.isConnected) continue;
       const sibling = pre.nextElementSibling;
@@ -230,7 +339,10 @@
 
       if (!block) {
         // Block became ineligible (e.g. language label arrived while streaming).
-        if (existing && existing.dataset.running !== 'true') existing.remove();
+        if (existing && existing.dataset.running !== 'true') {
+          pickers.get(existing)?.host.remove();
+          existing.remove();
+        }
         continue;
       }
       if (existing) {
@@ -243,17 +355,34 @@
       button.className = 'claude-kitty-runner-button';
       button.setAttribute(BUTTON_ATTR, 'true');
       button.dataset.language = block.language;
-      setButtonStatus(button, 'Run in Kitty', 'Execute this shell block in the configured Kitty window.', false);
+      resetButton(button);
       button.addEventListener('click', (event) => {
-        if (CHATGPT && (!event.isTrusted || !button.isConnected)) return;
+        // Only a real click runs anything: a script on the page must not be able to run shell commands.
+        if (!event.isTrusted || !button.isConnected) return;
         // React may replace the block while leaving our sibling button in place.
-        const target = button.previousElementSibling;
-        if (!target?.matches(BLOCK_SELECTOR)) return;
-        const current = eligibleCodeBlock(target);
-        runCommand(button, current ? current.command : '');
+        const block = button.previousElementSibling;
+        if (!block?.matches(BLOCK_SELECTOR)) return;
+        const current = eligibleCodeBlock(block);
+        let target = targetsSupported ? selectedTarget : '';
+        if (needsChoice()) {
+          target = pickers.get(button)?.select.value || '';
+          if (!target) {
+            askForTarget(button);
+            return;
+          }
+        } else if (targets.length) {
+          target = targets[0].id;
+        }
+        runCommand(button, current ? current.command : '', target);
       });
+      button.addEventListener('pointerenter', () => { refreshTargets(); });
+      button.addEventListener('focus', () => { refreshTargets(); });
       pre.insertAdjacentElement('afterend', button);
+      button.insertAdjacentElement('afterend', createPicker(button));
+      renderPicker(button);
+      added = true;
     }
+    if (added) refreshTargets();
   }
 
   function gmRequest(options) {
@@ -482,20 +611,23 @@
     setButtonStatus(button, 'Still running / uncertain', 'No completion result was received within 30 minutes. The bridge will not retry the command. Use the Violentmonkey menu "Release stuck Kitty job" if nothing is running.', false);
   }
 
-  async function runCommand(button, command) {
+  async function runCommand(button, command, target) {
     if (button.disabled || button.dataset.running === 'true') return;
     if (!command.trim()) {
       setButtonStatus(button, 'No shell command', 'Wait for a complete, eligible shell block before trying again.', false);
       return;
     }
     button.dataset.running = 'true';
+    delete button.dataset.needsTarget;
+    const select = pickers.get(button)?.select;
+    if (select) select.disabled = true;
     setButtonStatus(button, 'Starting in Kitty…', 'Submitting this command once. Do not click again.', true);
     const originalPath = location.pathname + location.search;
     const startedAt = Date.now();
 
     let submitted = false;
     try {
-      const response = await authenticatedRequest('POST', '/api/run', { command });
+      const response = await authenticatedRequest('POST', '/api/run', target ? { command, target } : { command });
       submitted = true;
       if (!response.job_id) {
         const error = new Error('Bridge accepted the request but did not return a job ID. Check the bridge state before retrying.');
@@ -507,8 +639,12 @@
     } catch (error) {
       const uncertain = submitted || !!(error && error.uncertain);
       let label = uncertain ? 'Execution outcome uncertain — check Kitty' : 'Kitty runner error';
-      if (!uncertain && error && error.code === 'runner_busy') label = 'Runner busy';
+      if (!uncertain && error && error.code === 'runner_busy') label = 'Tab busy';
       if (!uncertain && error && error.code === 'shell_busy') label = 'Shell not at prompt';
+      if (!uncertain && error && (error.code === 'target_required' || error.code === 'target_missing')) {
+        askForTarget(button);
+        return;
+      }
       setButtonStatus(
         button,
         label,
@@ -517,6 +653,9 @@
       );
     } finally {
       delete button.dataset.running;
+      if (select) select.disabled = false;
+      renderPicker(button);
+      refreshTargets(true);
     }
   }
 
@@ -539,5 +678,11 @@
   observer.observe(document.documentElement, observerOptions);
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('urlchange', scheduleScan);
+  // Coming back from Kitty: a tab may have been activated or closed meanwhile.
+  const refreshIfShown = () => {
+    if (document.visibilityState !== 'hidden' && document.querySelector('[' + BUTTON_ATTR + ']')) refreshTargets();
+  };
+  window.addEventListener('focus', refreshIfShown);
+  document.addEventListener('visibilitychange', refreshIfShown);
   addButtons();
 })();

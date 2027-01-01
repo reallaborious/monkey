@@ -43,18 +43,18 @@ Token:  $CONFIG_DIR/token
 
 No Kitty settings were changed and the service was not started.
 The Kitty socket and window ID are no longer configured here. They are recorded
-when you run claude-runner-on inside the Runner window.
+when you run claude-runner-on inside a Kitty tab.
 
 Next steps:
   1. Add the shell commands to ~/.bashrc and open a new Kitty window:
        $INSTALL_DIR/bridge.py --print-shell-snippet >> ~/.bashrc
-  2. In the Runner window run: claude-runner-on
+  2. In every tab that may run commands: claude-runner-on
   3. Then run:
        $INSTALL_DIR/bridge.py --config "$CONFIG_DIR/config.json" --doctor
        systemctl --user enable --now claude-kitty-bridge.service
        $INSTALL_DIR/bridge.py --config "$CONFIG_DIR/config.json" --show-token
 Optional: set kitten_binary (and kitty_password_file) in config.json.
 
-Commands are typed unchanged into the window where you run claude-runner-on; no window, tab or split is opened.
+Commands are typed unchanged into a tab where you ran claude-runner-on; no window, tab or split is opened.
 Every command is logged to ~/.claude_commands.log.
 EOF

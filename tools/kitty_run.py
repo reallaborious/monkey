@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # kitty_run: type one command verbatim into an existing kitty window, print its output, return its exit status.
-# version: 0.3.2
+# version: 0.3.3
 # usage:  kitty_run.py --window ID [--shell-pid PID] [--to ADDRESS] [-t SECONDS] [--stdin] ['COMMAND']
 # kitty:  needs a running kitty with remote control on a socket, for example
 #         kitty --listen-on unix:/run/user/1000/kitty.sock -o allow_remote_control=socket-only
@@ -24,7 +24,8 @@
 #         kitten is not on the service's PATH
 # log:    ~/.claude_commands.log (override: KITTY_RUN_LOG), tab separated: time, exit status, directory, command
 #         (a command with newlines or tabs is written as one JSON string, so a record stays on one line)
-#         next to it: LOG.lock (one run at a time), LOG.out (output of the last command), LOG.hook (the shell hook)
+#         next to it: LOG.lock (one run per window at a time; different windows run in parallel), LOG.hook (the shell hook),
+#         LOG.out.WINDOW (that window's output; removed once printed, kept after a timeout)
 # exit:   the command's status; 2 setup or usage error; 3 window busy or another run holds the lock; 4 kitty gave
 #         no result although the prompt is back (the command may have run); 124 timeout
 import os
@@ -69,7 +70,10 @@ def handle_result(args, data, target_window_id, boss):
 handle_result.no_ui = True  # no overlay window: kitty calls handle_result directly
 
 def on_set_user_var(boss, window, data):  # called by kitty, not by this script
-    if data["key"] != RC or data["value"] is None or OUT not in window.user_vars:
+    if data["key"] != RC or data["value"] is None:
+        return
+    window.claude_reported = True  # the hook is alive, whether or not a run is waiting for the output
+    if OUT not in window.user_vars:
         return
     # The status arrives before the prompt is drawn, so the output of the command still ends at the cursor. Read it now:
     # after the prompt is drawn, the next prompt overwrites kitty's start-of-output mark when the output is empty or has no
@@ -81,7 +85,6 @@ def on_set_user_var(boss, window, data):  # called by kitty, not by this script
     except Exception as error:  # kitty would only print this on its own stderr
         status = f"watcher failed: {error!r}"
     count = int(window.user_vars.get(DONE, "0").split()[0]) + 1
-    window.claude_reported = True
     window.set_user_var(DONE, f"{count} {status}")
 
 def on_cmd_startstop(boss, window, data):  # called by kitty
@@ -153,9 +156,16 @@ def setup(to):
     password = os.environ.get("KITTY_RUN_PASSWORD_FILE") or ""
     PREFIX[:] = [find_kitten(), "@"] + (["--to", address] if address else []) + (["--password-file", password] if password else [])
 
-def take_lock(seconds):
-    """One command at a time. Wait at most `seconds` for another run to finish."""
-    import fcntl, time
+def window_key(address, window_id):
+    """Names one window of one kitty: window IDs repeat between kitty processes."""
+    import hashlib
+    return f"{window_id}-{hashlib.sha256(address.encode('utf-8', 'surrogateescape')).hexdigest()[:8]}"
+
+def take_lock(seconds, key):
+    """One command per window at a time: lock the byte of LOG.lock that belongs to the window.
+    Wait at most `seconds` for another run in the same window to finish."""
+    import fcntl, hashlib, time
+    offset = int.from_bytes(hashlib.sha256(key.encode()).digest()[:6], "big")
     path = LOG + ".lock"
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -164,11 +174,11 @@ def take_lock(seconds):
     end = time.monotonic() + seconds
     while True:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
             return descriptor
-        except BlockingIOError:
+        except (BlockingIOError, PermissionError):
             if time.monotonic() >= end:
-                fail(f"another kitty_run is still running (waited {seconds:g}s); nothing sent", 3)
+                fail(f"another kitty_run is still running in this window (waited {seconds:g}s); nothing sent", 3)
             time.sleep(0.1)
 
 def kitten(*args, data=None):
@@ -251,9 +261,9 @@ def run(window, command, timeout):
         time.sleep(0.1)
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     outcome = status if status is not None else ("timeout" if problem == "timeout" else "lost")
-    with open(LOG, "a", encoding="utf-8", errors="surrogateescape", opener=private) as log:
-        shown = json.dumps(command, ensure_ascii=False) if multiline else command
-        log.write(f"{stamp}\t{outcome}\t{cwd}\t{shown}\n")
+    shown = json.dumps(command, ensure_ascii=False) if multiline else command
+    with open(LOG, "ab", buffering=0, opener=private) as log:
+        log.write(f"{stamp}\t{outcome}\t{cwd}\t{shown}\n".encode("utf-8", "surrogateescape"))
     return status, problem, window
 
 def history_risk(command):
@@ -311,8 +321,10 @@ def load_hook(window_id, shell_pid):
     import shlex
     path = LOG + ".hook"
     try:
-        with open(path, "w", encoding="utf-8", opener=private) as file:
+        temporary = f"{path}.{os.getpid()}"
+        with open(temporary, "w", encoding="utf-8", opener=private) as file:
             file.write(HOOK_SCRIPT)
+        os.replace(temporary, path)
     except OSError as error:
         fail(f"cannot write {path}: {error}")
     # the leading space keeps the line out of bash history where HISTCONTROL has ignorespace
@@ -346,20 +358,22 @@ def main():
     command = command.rstrip("\n")
     check_command(command)
     setup(args.to)
-    lock = take_lock(args.timeout)
+    key = window_key(args.to or os.environ.get("KITTY_RUN_TO") or os.environ.get("KITTY_LISTEN_ON") or "", args.window)
+    lock = take_lock(args.timeout, key)
+    out = f"{LOG}.out.{key}"
     window = find_window(args.window)
     if window is None:
         fail(f"window {args.window} is closed; nothing sent. Run claude-runner-on in the terminal to use")
     shell_pid = args.shell_pid or window["pid"]
     shell = shell_of(window, shell_pid)
-    kitten("kitten", f"--match=id:{args.window}", os.path.abspath(__file__), LOG + ".out")
+    kitten("kitten", f"--match=id:{args.window}", os.path.abspath(__file__), out)
     if window["user_vars"].get(HOOK) != str(shell_pid):
         window = load_hook(args.window, shell_pid)
     else:
         window = find_window(args.window)
     window["cwd"] = shell.get("cwd") or window["cwd"]  # for the log
     status, problem, window = run(window, command, args.timeout)
-    output = window["user_vars"].get(OUT, LOG + ".out")
+    output = window["user_vars"].get(OUT, out)
     if status is None:
         emit(kitten("get-text", f"--match=id:{args.window}", "--extent=screen").encode("utf-8", "replace"))
         if problem == "timeout":
@@ -368,7 +382,14 @@ def main():
         kitten("set-user-vars", f"--match=id:{args.window}", HOOK)  # no value: removes it, e.g. after `exec bash`
         fail(problem, 4)
     with open(output, "rb") as file:
-        emit(file.read())
+        data = file.read()
+    # Stop the watcher storing what you type yourself, then remove the copy of this output.
+    kitten("set-user-vars", f"--match=id:{args.window}", OUT)
+    try:
+        os.unlink(output)
+    except FileNotFoundError:
+        pass
+    emit(data)
     sys.exit(status)
 
 if __name__ == "__main__":

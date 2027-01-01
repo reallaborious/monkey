@@ -11,7 +11,7 @@ const SOURCE = readScript('claude-kitty-runner.user.js');
 const META = parseMeta(SOURCE);
 const TOKEN = 'x'.repeat(64);
 
-function setup({ chatGPT = false, command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false } = {}) {
+function setup({ chatGPT = false, command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false, targets = [], stored = {}, runError = null } = {}) {
   const dom = new JSDOM(
     '<!doctype html><html><head></head><body>'
       + '<main><pre data-language="bash"><code></code></pre>'
@@ -25,15 +25,23 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
   window.document.querySelector('pre[data-language="bash"] code').textContent = command;
   window.HTMLElement.prototype.getClientRects = function getClientRects() { return { length: 1 }; };
 
-  // jsdom creates only untrusted clicks. Capture the listener to exercise its trusted path too.
+  // jsdom creates only untrusted clicks. Capture the listener to exercise the trusted path.
   const listeners = new WeakMap();
+  const addListener = window.HTMLButtonElement.prototype.addEventListener;
+  window.HTMLButtonElement.prototype.addEventListener = function (type, listener, options) {
+    if (type === 'click') listeners.set(this, listener);
+    return addListener.call(this, type, listener, options);
+  };
+  // The tab list lives in a closed shadow root; keep a handle on it.
+  const shadows = new WeakMap();
+  const attachShadow = window.Element.prototype.attachShadow;
+  window.Element.prototype.attachShadow = function (options) {
+    const root = attachShadow.call(this, options);
+    shadows.set(this, root);
+    return root;
+  };
   if (chatGPT) {
-    const { document, HTMLButtonElement } = window;
-    const addListener = HTMLButtonElement.prototype.addEventListener;
-    HTMLButtonElement.prototype.addEventListener = function (type, listener, options) {
-      if (type === 'click') listeners.set(this, listener);
-      return addListener.call(this, type, listener, options);
-    };
+    const { document } = window;
     const reply = document.createElement('article');
     reply.dataset.messageAuthorRole = 'assistant';
     document.querySelector('main').prepend(reply);
@@ -48,7 +56,9 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
   const storage = new Map([
     ['claude-kitty-runner:token', TOKEN],
     ['claude-kitty-runner:bridge-url', 'http://127.0.0.1:8765'],
+    ...Object.entries(stored),
   ]);
+  const bridge = { targets, runError };
   const requests = [];
   let runCount = 0;
   let getFailureCount = 0;
@@ -61,8 +71,14 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
   window.GM_xmlhttpRequest = (options) => {
     requests.push(options);
     const deliver = () => {
-      if (options.method === 'POST' && options.url.endsWith('/api/run')) {
+      if (options.url.endsWith('/api/targets')) {
+        options.onload({ status: 200, responseText: JSON.stringify({ targets: bridge.targets }) });
+      } else if (options.method === 'POST' && options.url.endsWith('/api/run')) {
         runCount++;
+        if (bridge.runError) {
+          options.onload({ status: 409, responseText: JSON.stringify({ error: bridge.runError, message: 'refused: ' + bridge.runError }) });
+          return;
+        }
         if (failPost) {
           options.onerror({ error: 'connection reset' });
           return;
@@ -96,8 +112,17 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
   window.eval(SOURCE);
   const button = window.document.querySelector('[data-claude-kitty-runner]');
   return {
-    dom, window, button, requests, storage,
+    dom, window, button, requests, storage, bridge,
     userClick: (target = button) => listeners.get(target)({ isTrusted: true }),
+    host: (target = button) => target.nextElementSibling,
+    select: (target = button) => shadows.get(target.nextElementSibling).querySelector('select'),
+    choose(value, target = button) {
+      const select = shadows.get(target.nextElementSibling).querySelector('select');
+      select.value = value;
+      select.dispatchEvent(new window.Event('change'));
+    },
+    posted: () => requests.filter((request) => request.method === 'POST' && request.url.endsWith('/api/run'))
+      .map((request) => JSON.parse(request.data)),
     runCount: () => runCount,
     getFailureCount: () => getFailureCount,
     sendClicks: () => sendClicks,
@@ -130,7 +155,7 @@ test('uses the latest streamed code text when the button is clicked', async () =
   const code = fixture.window.document.querySelector('pre[data-language="bash"] code');
   const streamedCommand = 'echo completed command; printf "%s\\n" "latest text"';
   code.textContent = streamedCommand;
-  fixture.button.click();
+  fixture.userClick();
   await wait(fixture.window, 80);
 
   const post = fixture.requests.find((request) => request.method === 'POST' && request.url.endsWith('/api/run'));
@@ -180,11 +205,11 @@ test('installer systemd-quotes custom XDG config paths with spaces and metachara
 test('one click sends the exact code and appends output without replacing the existing draft or clicking Send', async () => {
   const command = 'printf "%s\\n" "hello";\nprintf "%s\\n" "world"';
   const fixture = setup({ command });
-  fixture.button.click();
-  fixture.button.click();
+  fixture.userClick();
+  fixture.userClick();
   await wait(fixture.window, 80);
 
-  const post = fixture.requests.find((request) => request.method === 'POST');
+  const post = fixture.requests.find((request) => request.method === 'POST' && request.url.endsWith('/api/run'));
   assert.ok(post);
   assert.equal(JSON.parse(post.data).command, command);
   assert.equal(fixture.runCount(), 1);
@@ -200,7 +225,7 @@ test('one click sends the exact code and appends output without replacing the ex
 
 test('inserts nonzero exit status and empty output explicitly', async () => {
   const fixture = setup({ result: { output: '', exit_code: 17 } });
-  fixture.button.click();
+  fixture.userClick();
   await wait(fixture.window, 80);
   const composer = fixture.window.document.querySelector('[data-testid="chat-input"]');
   assert.match(composer.textContent, /\(no output\)/);
@@ -210,7 +235,7 @@ test('inserts nonzero exit status and empty output explicitly', async () => {
 
 test('uses a remounted composer when the command finishes', async () => {
   const fixture = setup({ postDelay: 25 });
-  fixture.button.click();
+  fixture.userClick();
   const editor = fixture.window.document.querySelector('[data-cds="ChatComposerEditor"]');
   fixture.window.setTimeout(() => {
     const replacement = fixture.window.document.createElement('div');
@@ -227,7 +252,7 @@ test('uses a remounted composer when the command finishes', async () => {
 
 test('does not insert output into a different chat after SPA navigation', async () => {
   const fixture = setup({ postDelay: 25 });
-  fixture.button.click();
+  fixture.userClick();
   fixture.window.setTimeout(() => {
     fixture.window.history.pushState({}, '', '/chat/another-chat');
   }, 8);
@@ -251,7 +276,7 @@ test('adds buttons to shell blocks rendered after initial page load', async () =
 
 test('reconnects after temporary bridge failure without resubmitting the command', async () => {
   const fixture = setup({ transientGetFailures: 2 });
-  fixture.button.click();
+  fixture.userClick();
   await wait(fixture.window, 2400);
   assert.equal(fixture.runCount(), 1);
   assert.equal(fixture.getFailureCount(), 2);
@@ -263,11 +288,11 @@ test('reconnects after temporary bridge failure without resubmitting the command
 
 test('keeps the button disabled when the POST response is lost after possible dispatch', async () => {
   const fixture = setup({ failPost: true });
-  fixture.button.click();
+  fixture.userClick();
   await wait(fixture.window, 60);
   assert.equal(fixture.runCount(), 1);
   assert.equal(fixture.button.disabled, true);
-  fixture.button.click();
+  fixture.userClick();
   await wait(fixture.window, 40);
   assert.equal(fixture.runCount(), 1);
   fixture.dom.window.close();
@@ -292,7 +317,7 @@ test('sends only the prompt lines of a shell transcript', async () => {
   const pre = fixture.window.document.querySelector('pre[data-language="bash"]');
   pre.dataset.language = 'console';
   pre.querySelector('code').textContent = '$ echo a \\\n  b\na b\n$ pwd\n/tmp';
-  fixture.button.click();
+  fixture.userClick();
   await wait(fixture.window, 80);
   const post = fixture.requests.find((request) => request.method === 'POST' && request.url.endsWith('/api/run'));
   assert.equal(JSON.parse(post.data).command, 'echo a \\\n  b\npwd');
@@ -305,7 +330,7 @@ test('ChatGPT requires a user click and appends the latest code and result to th
   t.after(() => window.close());
   const { document } = window;
   button.click();
-  assert.equal(requests.length, 0);
+  assert.equal(fixture.runCount(), 0);
   const pre = document.querySelector('pre');
   pre.removeAttribute('data-language');
   pre.innerHTML = '<div>Bash<button>Copy code</button></div><code class="language-bash">echo <span>one</span>\necho two</code>';
@@ -313,14 +338,14 @@ test('ChatGPT requires a user click and appends the latest code and result to th
   userClick();
   await wait(window, 80);
   assert.equal(fixture.runCount(), 1);
-  assert.equal(JSON.parse(requests[0].data).command, 'echo one\necho two');
+  assert.equal(fixture.posted()[0].command, 'echo one\necho two');
   assert.match(document.querySelector('#prompt-textarea').textContent, /^Existing draft\n\n--- Kitty command output ---[\s\S]*Linux test-host/);
-  assert.ok(requests.at(-1).url.endsWith('/ack'));
+  assert.equal(requests.filter((request) => request.url.endsWith('/ack')).length, 1);
   assert.equal(fixture.sendClicks(), 0);
 });
 
 test('ChatGPT preserves CodeMirror lines and skips incomplete editors, user turns and drafts', async (t) => {
-  const { window, requests, userClick } = setup({ chatGPT: true });
+  const { window, userClick, posted } = setup({ chatGPT: true });
   t.after(() => window.close());
   const { document } = window;
   document.querySelector('article').outerHTML = `
@@ -351,14 +376,14 @@ test('ChatGPT preserves CodeMirror lines and skips incomplete editors, user turn
   assert.equal(buttons[0].previousElementSibling.dataset.codeBlock, 'true');
   userClick(buttons[0]);
   await wait(window, 80);
-  assert.equal(JSON.parse(requests[0].data).command, 'echo hello\n\n  pwd');
+  assert.equal(posted()[0].command, 'echo hello\n\n  pwd');
   document.querySelector('.cm-content').dataset.language = 'python';
   await wait(window);
   assert.equal(document.querySelector('[data-claude-kitty-runner]'), null);
 });
 
 test('ChatGPT uses the remounted textarea and preserves line breaks in structured code', async (t) => {
-  const { window, userClick, requests } = setup({ chatGPT: true });
+  const { window, userClick, posted } = setup({ chatGPT: true });
   t.after(() => window.close());
   const { document } = window;
   document.querySelector('article').innerHTML = '<div data-markdown-copy="code-block"><div data-code-block-source="true">pwd<br>ls</div></div>';
@@ -366,7 +391,7 @@ test('ChatGPT uses the remounted textarea and preserves line breaks in structure
   userClick(document.querySelector('[data-claude-kitty-runner]'));
   document.querySelector('#prompt-textarea').outerHTML = '<textarea name="prompt-textarea">Draft</textarea>';
   await wait(window, 80);
-  assert.equal(JSON.parse(requests[0].data).command, 'pwd\nls');
+  assert.equal(posted()[0].command, 'pwd\nls');
   assert.match(document.querySelector('textarea').value, /^Draft\n\n--- Kitty command output ---/);
 });
 
@@ -383,4 +408,106 @@ test('ChatGPT never writes to another conversation or an unrelated editor', asyn
     assert.match(button.textContent, navigate ? /chat changed/ : /composer missing/);
     assert.ok(!requests.some(request => request.url.endsWith('/ack')));
   }
+});
+
+const TABS = [
+  { id: 'a'.repeat(16), label: 'Tab 1: ~/one (#1)', busy: false },
+  { id: 'b'.repeat(16), label: 'Tab 2: <b>logs</b> (#2)', busy: true },
+];
+const [ONE, TWO] = TABS.map((tab) => tab.id);
+
+test('a script on the page cannot run a command by clicking the button', async () => {
+  const fixture = setup();
+  fixture.button.click();
+  fixture.button.dispatchEvent(new fixture.window.MouseEvent('click', { bubbles: true }));
+  await wait(fixture.window, 60);
+  assert.equal(fixture.runCount(), 0);
+  fixture.dom.window.close();
+});
+
+test('one activated tab needs no list and receives the command', async () => {
+  const fixture = setup({ targets: [TABS[0]] });
+  await wait(fixture.window);
+  assert.equal(fixture.host().style.display, 'none');
+  fixture.userClick();
+  await wait(fixture.window, 80);
+  assert.deepEqual(fixture.posted(), [{ command: 'echo hello', target: ONE }]);
+  fixture.dom.window.close();
+});
+
+test('two tabs show a list, nothing runs until one is chosen, and the choice is remembered', async () => {
+  const fixture = setup({ targets: TABS });
+  await wait(fixture.window);
+  const select = fixture.select();
+  assert.equal(fixture.host().style.display, 'inline-block');
+  assert.equal(fixture.host().shadowRoot, null, 'tab names must not be readable through the page DOM');
+  assert.equal(select.value, '');
+  assert.deepEqual([...select.options].map((option) => option.textContent),
+    ['Choose Kitty tab…', 'Tab 1: ~/one (#1)', 'Tab 2: <b>logs</b> (#2) (busy)']);
+
+  fixture.userClick();
+  await wait(fixture.window);
+  assert.equal(fixture.runCount(), 0);
+  assert.equal(fixture.button.textContent, 'Choose a Kitty tab');
+
+  fixture.choose(TWO);
+  assert.equal(fixture.button.textContent, 'Run in Kitty');
+  assert.equal(fixture.storage.get('claude-kitty-runner:target'), TWO);
+  fixture.userClick();
+  assert.equal(fixture.select().disabled, true);
+  await wait(fixture.window, 80);
+  assert.deepEqual(fixture.posted(), [{ command: 'echo hello', target: TWO }]);
+  assert.equal(fixture.select().disabled, false);
+  assert.equal(fixture.select().value, TWO);
+  fixture.dom.window.close();
+});
+
+test('the list appears on ChatGPT too, and the chosen tab receives the command', async () => {
+  const fixture = setup({ chatGPT: true, targets: TABS, stored: { 'claude-kitty-runner:target': TWO } });
+  await wait(fixture.window);
+  assert.equal(fixture.host().style.display, 'inline-block');
+  assert.equal(fixture.select().value, TWO);
+  fixture.choose(ONE);
+  fixture.userClick();
+  await wait(fixture.window, 80);
+  assert.deepEqual(fixture.posted(), [{ command: 'echo hello', target: ONE }]);
+  fixture.dom.window.close();
+});
+
+test('when the chosen tab is gone nothing is sent to another one without a new choice', async () => {
+  const fixture = setup({ targets: [TABS[0]], stored: { 'claude-kitty-runner:target': TWO } });
+  await wait(fixture.window);
+  assert.equal(fixture.host().style.display, 'inline-block');
+  assert.equal(fixture.select().value, '');
+  fixture.userClick();
+  await wait(fixture.window);
+  assert.equal(fixture.runCount(), 0);
+  fixture.choose(ONE);
+  fixture.userClick();
+  await wait(fixture.window, 80);
+  assert.deepEqual(fixture.posted(), [{ command: 'echo hello', target: ONE }]);
+  fixture.dom.window.close();
+});
+
+test('a tab closed after the list was read is reported and the list is read again', async () => {
+  const fixture = setup({ targets: TABS, stored: { 'claude-kitty-runner:target': TWO } });
+  await wait(fixture.window);
+  fixture.bridge.targets = [TABS[0]];
+  fixture.bridge.runError = 'target_missing';
+  fixture.userClick();
+  await wait(fixture.window, 80);
+  assert.equal(fixture.button.textContent, 'Choose a Kitty tab');
+  assert.equal(fixture.button.disabled, false);
+  assert.equal(fixture.select().value, '');
+  assert.equal(fixture.select().options.length, 2);
+  fixture.dom.window.close();
+});
+
+test('a busy tab is named as such', async () => {
+  const fixture = setup({ targets: TABS, stored: { 'claude-kitty-runner:target': TWO }, runError: 'runner_busy' });
+  await wait(fixture.window);
+  fixture.userClick();
+  await wait(fixture.window, 80);
+  assert.equal(fixture.button.textContent, 'Tab busy');
+  fixture.dom.window.close();
 });

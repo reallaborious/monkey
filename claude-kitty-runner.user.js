@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Claude: Kitty Runner 1.0.7
+// @name         Claude: Kitty Runner 1.0.8
 // @namespace    local.claude.kitty-runner
-// @version      1.0.7
+// @version      1.0.8
 // @description  Runs shell-like and unlabelled code blocks in the Kitty tab you choose and appends the result to the current Claude or ChatGPT draft.
 // @author       reallaborious
 // @match        https://claude.ai/*
@@ -31,6 +31,13 @@
   const BLOCK_SELECTOR = CHATGPT
     ? 'pre, [data-code-block="true"], [data-markdown-copy="code-block"], .cm-editor'
     : 'pre';
+  const CHATGPT_ASSISTANT = '[data-message-author-role="assistant"], [data-turn="assistant"], '
+    + '[data-chatgpt-search-unit-key$=":a"], [data-chatgpt-search-unit-key$=":assistant"], '
+    + '[data-content-search-unit-key$=":assistant"]';
+  const CHATGPT_USER = '[data-message-author-role="user"], [data-turn="user"], '
+    + '[data-chatgpt-search-unit-key$=":user"], [data-content-search-unit-key$=":user"]';
+  const DOT_ROW = '.message-list article.message-row';
+  const STREAMING = '[data-talvt-turn-state]:not([data-talvt-turn-state="complete"]), [data-is-streaming="true"]';
   // Labels treated as shell code.
   const SHELL_LANGUAGES = new Set([
     'bash', 'sh', 'zsh', 'ksh', 'dash', 'ash', 'fish', 'csh', 'tcsh',
@@ -52,7 +59,11 @@
   const observerOptions = { childList: true, subtree: true };
   if (CHATGPT) {
     observerOptions.characterData = true;
-    observerOptions.attributeFilter = ['class', 'data-language', 'lang', 'data-code-block', 'data-markdown-copy'];
+    observerOptions.attributeFilter = [
+      'class', 'data-language', 'lang', 'data-code-block', 'data-markdown-copy', 'contenteditable',
+      'data-message-author-role', 'data-turn', 'data-chatgpt-search-unit-key', 'data-content-search-unit-key',
+      'data-dot-message', 'data-talvt-turn-state', 'data-is-streaming',
+    ];
   }
 
   // 1.0.6 moved the default port. Once, replace a stored old default; a port entered later is kept.
@@ -288,6 +299,15 @@
     return found ? out.join('\n') : text;
   }
 
+  function isChatGPTAssistantBlock(block) {
+    if (block.closest(CHATGPT_USER) || block.closest(STREAMING)) return false;
+    if (/^\/dots(?:\/|$)/.test(location.pathname)) {
+      // Dot renders the same Markdown for both sides. Check the message row for authorship.
+      return block.closest(DOT_ROW)?.matches('[data-dot-message="true"]:not(.self)') ?? false;
+    }
+    return !!block.closest(CHATGPT_ASSISTANT);
+  }
+
   // ChatGPT can render a single fence as a wrapper, a pre and a CodeMirror editor.
   // Attach one button outside the outermost block. Never include toolbar text.
   function readBlock(block) {
@@ -296,8 +316,8 @@
       return { language: languageFor(block, code), text: code.textContent };
     }
     if (block.parentElement?.closest(BLOCK_SELECTOR)) return null;
-    if (!block.closest('[data-message-author-role="assistant"], [data-turn="assistant"], [data-chatgpt-search-unit-key$=":a"]')) return null;
-    if (block.closest('form, #prompt-textarea, [contenteditable="true"], [data-message-author-role="user"]')) return null;
+    if (!isChatGPTAssistantBlock(block)) return null;
+    if (block.closest('form, #prompt-textarea, [contenteditable="true"]')) return null;
 
     const content = block.querySelector('.cm-content');
     const source = block.querySelector('[data-code-block-source="true"]');
@@ -680,7 +700,9 @@
   const observer = new MutationObserver((changes) => {
     if (!CHATGPT || changes.some(change => change.type === 'childList'
       || change.target.parentElement?.closest(BLOCK_SELECTOR)
-      || change.target.matches?.(BLOCK_SELECTOR))) scheduleScan();
+      || change.target.matches?.(BLOCK_SELECTOR)
+      // A turn can acquire its role or finish streaming without changing the code block.
+      || (change.type === 'attributes' && change.target.querySelector(BLOCK_SELECTOR)))) scheduleScan();
   });
   observer.observe(document.documentElement, observerOptions);
   window.addEventListener('popstate', scheduleScan);

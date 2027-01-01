@@ -11,7 +11,7 @@ const SOURCE = readScript('claude-kitty-runner.user.js');
 const META = parseMeta(SOURCE);
 const TOKEN = 'x'.repeat(64);
 
-function setup({ chatGPT = false, command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false, targets = [], stored = {}, runError = null } = {}) {
+function setup({ chatGPT = false, chatPath = '/c/test-chat', command = 'echo hello', python = 'print("no button")', postDelay = 0, result = {}, transientGetFailures = 0, failPost = false, targets = [], stored = {}, runError = null } = {}) {
   const dom = new JSDOM(
     '<!doctype html><html><head></head><body>'
       + '<main><pre data-language="bash"><code></code></pre>'
@@ -19,7 +19,7 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
       + '<div data-cds="ChatComposerEditor"><div data-testid="chat-input" contenteditable="true"><p>Existing draft</p></div></div>'
       + '<button id="send" type="button">Send</button></main>'
       + '</body></html>',
-    { url: chatGPT ? 'https://chatgpt.com/c/test-chat' : 'https://claude.ai/chat/test-chat', runScripts: 'outside-only', pretendToBeVisual: true }
+    { url: chatGPT ? `https://chatgpt.com${chatPath}` : 'https://claude.ai/chat/test-chat', runScripts: 'outside-only', pretendToBeVisual: true }
   );
   const { window } = dom;
   window.document.querySelector('pre[data-language="bash"] code').textContent = command;
@@ -380,6 +380,96 @@ test('ChatGPT preserves CodeMirror lines and skips incomplete editors, user turn
   document.querySelector('.cm-content').dataset.language = 'python';
   await wait(window);
   assert.equal(document.querySelector('[data-claude-kitty-runner]'), null);
+});
+
+test('ChatGPT recognizes current assistant turn keys and rescans when the reply completes or its role changes', async (t) => {
+  const fixture = setup({ chatGPT: true });
+  const { window } = fixture;
+  t.after(() => window.close());
+  const { document } = window;
+  const shell = '<pre><code class="language-bash"># kitty-runner-render-check</code></pre>';
+  document.querySelector('article').outerHTML = `
+    <section data-talvt-turn-state="streaming">
+      <div id="current-assistant">${shell}</div>
+    </section>
+    <div id="content-search-assistant" data-content-search-unit-key="turn-1:assistant">
+      ${shell}
+      <div id="ordinary-user" data-chatgpt-search-unit-key="turn-1:user">${shell}</div>
+    </div>
+    <div id="format-only" data-markdown-text-style="assistant-message">${shell}</div>`;
+
+  const turn = document.querySelector('#current-assistant');
+  const hasButton = (selector) => !!document.querySelector(selector + ' > [data-claude-kitty-runner]');
+  await wait(window);
+  assert.ok(hasButton('#content-search-assistant'));
+  assert.ok(!hasButton('#ordinary-user'));
+  assert.ok(!hasButton('#format-only'));
+  assert.ok(!hasButton('#current-assistant'));
+
+  turn.setAttribute('data-chatgpt-search-unit-key', 'turn-2:assistant');
+  await wait(window);
+  assert.ok(!hasButton('#current-assistant'));
+
+  turn.parentElement.setAttribute('data-talvt-turn-state', 'complete');
+  await wait(window);
+  assert.ok(hasButton('#current-assistant'));
+
+  turn.setAttribute('data-chatgpt-search-unit-key', 'turn-2:user');
+  await wait(window);
+  assert.ok(!hasButton('#current-assistant'));
+
+  turn.setAttribute('data-chatgpt-search-unit-key', 'turn-2:assistant');
+  await wait(window);
+  assert.ok(hasButton('#current-assistant'));
+  assert.deepEqual(fixture.posted(), []);
+});
+
+test('Dot uses completed code in assistant rows on the Dot route', async (t) => {
+  const fixture = setup({ chatGPT: true, chatPath: '/dots/test-chat' });
+  const { window } = fixture;
+  t.after(() => window.close());
+  const { document } = window;
+  const shell = '<pre><code class="language-bash"># kitty-runner-render-check</code></pre>';
+  document.querySelector('article').outerHTML = `
+    <div class="message-list">
+      <article id="dot-reply" class="message-row" data-dot-message="true" data-is-streaming="true">
+        <div class="message-bubble" data-markdown-text-style="assistant-message">${shell}</div>
+        <pre><code class="language-python"># not a shell block</code></pre>
+        <div class="cm-editor"><div class="cm-content" data-language="bash">
+          <div class="cm-line"># partial</div><div class="cm-gap"></div>
+        </div></div>
+      </article>
+      <article id="dot-user" class="message-row self" data-dot-message="true">
+        <div class="message-bubble" data-markdown-text-style="assistant-message">${shell}</div>
+      </article>
+      <article id="unclassified" class="message-row">${shell}</article>
+    </div>
+    <article class="message-row" data-dot-message="true">${shell}</article>
+    <div data-dot-composer contenteditable="true">${shell}</div>`;
+
+  const buttons = () => document.querySelectorAll('[data-claude-kitty-runner]');
+  await wait(window);
+  assert.equal(buttons().length, 0);
+
+  document.querySelector('#dot-reply').removeAttribute('data-is-streaming');
+  await wait(window);
+  assert.equal(buttons().length, 1);
+  assert.ok(buttons()[0].closest('#dot-reply .message-bubble'));
+
+  document.querySelector('#unclassified').setAttribute('data-dot-message', 'true');
+  await wait(window);
+  assert.equal(buttons().length, 2);
+  assert.ok(buttons()[1].closest('#unclassified'));
+
+  document.querySelector('#unclassified').classList.add('self');
+  await wait(window);
+  assert.equal(buttons().length, 1);
+
+  window.history.pushState({}, '', '/c/test-chat');
+  window.dispatchEvent(new window.PopStateEvent('popstate'));
+  await wait(window);
+  assert.equal(buttons().length, 0);
+  assert.deepEqual(fixture.posted(), []);
 });
 
 test('ChatGPT uses the remounted textarea and preserves line breaks in structured code', async (t) => {

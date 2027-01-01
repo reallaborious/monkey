@@ -97,8 +97,9 @@ function setup({ chatGPT = false, command = 'echo hello', python = 'print("no bu
           responseText: JSON.stringify({
             job_id: '00000000-0000-4000-8000-000000000001',
             status: 'completed',
-            output: 'Linux test-host 6.1.0',
-            exit_code: 0,
+            output: 'h$ uname\nLinux test-host 6.1.0',
+            exit_code: null,
+            note: '',
             ...result,
           }),
         });
@@ -216,20 +217,19 @@ test('one click sends the exact code and appends output without replacing the ex
   const composer = fixture.window.document.querySelector('[data-testid="chat-input"]');
   assert.match(composer.textContent, /Existing draft/);
   assert.match(composer.textContent, /--- Kitty command output ---/);
-  assert.match(composer.textContent, /\$ printf "%s\\n" "hello";/);
+  assert.match(composer.textContent, /--- Kitty command output ---\nh\$ uname\n/);
   assert.match(composer.textContent, /Linux test-host 6\.1\.0/);
-  assert.match(composer.textContent, /Exit code: 0/);
+  assert.doesNotMatch(composer.textContent, /Exit code/);
   assert.equal(fixture.sendClicks(), 0);
   fixture.dom.window.close();
 });
 
-test('inserts nonzero exit status and empty output explicitly', async () => {
-  const fixture = setup({ result: { output: '', exit_code: 17 } });
+test('inserts empty output and the bridge note explicitly', async () => {
+  const fixture = setup({ result: { output: '', note: 'Still running or waiting for input when this was captured.' } });
   fixture.userClick();
   await wait(fixture.window, 80);
   const composer = fixture.window.document.querySelector('[data-testid="chat-input"]');
-  assert.match(composer.textContent, /\(no output\)/);
-  assert.match(composer.textContent, /Exit code: 17/);
+  assert.match(composer.textContent, /\(no output\)\n\[Still running/);
   fixture.dom.window.close();
 });
 

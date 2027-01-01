@@ -13,15 +13,14 @@ import math
 import os
 import re
 import secrets
-import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -32,7 +31,14 @@ DEFAULT_CONFIG = APP_DIR / "config.json"
 DEFAULT_TOKEN = APP_DIR / "token"
 DEFAULT_PENDING = APP_DIR / "pending.json"
 DEFAULT_ACTIVE = APP_DIR / "active.json"
-VERSION = "1.2.4"
+VERSION = "1.2.5"
+# kitten reads stdin in pieces of this size, and Kitty wraps every piece in its own bracketed paste.
+SEND_CHUNK_BYTES = 2048
+# Output is read from the window itself, so it works for any host: a command is done when the text stops changing.
+POLL_SECONDS = 0.3
+QUIET_SECONDS = 1.5  # unchanged this long, back at the same prompt
+NEW_PROMPT_SECONDS = 5.0  # unchanged this long at a different prompt (after cd, ssh or exit)
+PROMPT_ENDS = ("$", "#", "%", "\u276f", "\u279c")
 MAX_ACKNOWLEDGED_JOB_IDS = 128
 MAX_RETAINED_RESULTS = 64
 # A job in one of these states no longer reserves the Runner.
@@ -66,6 +72,7 @@ class Job:
     output_truncated: bool = False
     error: str = ""
     error_type: str = ""
+    note: str = ""
     shell_pid: int = 0
     target: str = ""
     created_at: float = field(default_factory=time.time)
@@ -80,6 +87,7 @@ class Job:
             "output_truncated": self.output_truncated,
             "error": self.error,
             "error_type": self.error_type,
+            "note": self.note,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -94,8 +102,6 @@ def default_config() -> dict[str, Any]:
         "timeout_seconds": 300,
         "max_command_bytes": 65536,
         "max_output_bytes": 1000000,
-        # Empty: kitty_run.py next to bridge.py (installed), else tools/kitty_run.py of the repository checkout.
-        "kitty_run_path": "",
         "result_ttl_seconds": 900,
     }
 
@@ -160,8 +166,6 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
     ttl = config.get("result_ttl_seconds")
     if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 60 <= ttl <= 86400:
         raise BridgeError("result_ttl_seconds must be a number from 60 to 86400.", "configuration", 500)
-    if not isinstance(config.get("kitty_run_path"), str):
-        raise BridgeError("kitty_run_path must be a string.", "configuration", 500)
     password_file = str(config.get("kitty_password_file") or "")
     if password_file:
         try:
@@ -360,53 +364,106 @@ def target_label(info: dict[str, Any], window_id: int) -> str:
     return place + ": " + " — ".join(part for part in parts if part) + " (#" + str(window_id) + ")"
 
 
-def kitty_run_script(config: dict[str, Any]) -> Path:
-    """The kitty_run.py to use: the configured path, else the one installed next to bridge.py, else the checkout's."""
-    configured = str(config.get("kitty_run_path") or "")
-    if configured:
-        return Path(configured).expanduser()
-    here = Path(__file__).resolve()
-    beside = here.with_name("kitty_run.py")
-    return beside if beside.is_file() else here.parents[1] / "tools" / "kitty_run.py"
+def clean_command(command: Any, max_bytes: int) -> str:
+    """The text to paste. Control characters are refused: a web page could use them to leave the paste and press keys."""
+    if not isinstance(command, str):
+        raise BridgeError("Command must be a non-empty string.", "invalid_command", 400)
+    command = command.replace("\r\n", "\n").rstrip("\n")  # Enter is sent separately
+    if not command.strip():
+        raise BridgeError("Command must be a non-empty string.", "invalid_command", 400)
+    if any((ord(c) < 32 and c not in "\n\t") or 127 <= ord(c) < 160 or 0xD800 <= ord(c) < 0xE000 for c in command):
+        raise BridgeError("The command contains control or invalid characters; nothing was sent.", "invalid_command", 400)
+    if len(command.encode("utf-8")) > max_bytes:
+        raise BridgeError("Command exceeds max_command_bytes.", "command_too_large", 413)
+    return command
 
 
-def kitty_run_environment(config: dict[str, Any]) -> dict[str, str]:
-    env = dict(os.environ)
-    kitten = shutil.which(str(config.get("kitten_binary") or "kitten"))
-    if kitten:
-        env["KITTY_RUN_KITTEN"] = kitten
-    password_file = str(config.get("kitty_password_file") or "")
-    if password_file:
-        env["KITTY_RUN_PASSWORD_FILE"] = password_file
-    return env
+def utf8_chunks(data: bytes, limit: int) -> list[bytes]:
+    """Split UTF-8 into pieces of at most `limit` bytes without cutting a character."""
+    chunks: list[bytes] = []
+    start = 0
+    while start < len(data):
+        end = min(start + limit, len(data))
+        while end < len(data) and data[end] & 0xC0 == 0x80:
+            end -= 1
+        chunks.append(data[start:end])
+        start = end
+    return chunks
 
 
-def interpret_kitty_run(returncode: int, stdout: bytes, stderr: bytes, max_bytes: int) -> dict[str, Any]:
-    """Map one finished kitty_run.py to a job outcome.
+def screen_lines(text: str) -> list[str]:
+    lines = [line.rstrip() for line in text.split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
 
-    kitty_run.py writes to its own stderr only when it fails, and the command's output only to stdout, so a silent
-    stderr means the exit status is the command's. Its own failure codes (2, 3, 4, 124) are then never mistaken for one.
+
+def new_lines(before: list[str], after: list[str], command_line: str = "") -> list[str] | None:
+    """The part of `after` from the line that was last in `before` (the prompt that received the paste).
+
+    Full scrollback loses lines at the top, so up to all but three old lines may be gone. Repeated output can
+    line up in several places; the latest one that shows the pasted command wins. None: the two texts do not
+    line up (the screen was cleared, a full-screen program replaced it, or the output outgrew the scrollback).
     """
-    output = stdout.decode("utf-8", errors="replace")
-    if output.endswith("\n"):
-        output = output[:-1]  # the shell's own newline after the last line
-    limited, truncated = limit_output(output, max_bytes)
-    message = stderr.decode("utf-8", errors="replace").strip()
-    outcome: dict[str, Any] = {"output": limited, "truncated": truncated, "exit_code": None, "error": "", "error_type": ""}
-    if returncode < 0:
-        outcome.update(status="lost", error="kitty_run.py was stopped by signal " + str(-returncode) + ". The command may have run; it was not re-run.", error_type="runner_stopped")
-    elif not message:
-        outcome.update(status="completed", exit_code=returncode)
-    elif returncode == 3:
-        busy = "another kitty_run" in message
-        outcome.update(status="aborted", error=message, error_type="runner_busy" if busy else "shell_busy")
-    elif returncode == 124:
-        outcome.update(status="lost", error=message + " The command was not re-run.", error_type="execution_timeout")
-    elif returncode == 4:
-        outcome.update(status="lost", error=message + " The command was not re-run.", error_type="no_result")
-    else:
-        outcome.update(status="aborted", error=message[:600], error_type="runner_failed")
-    return outcome
+    prompt = before[-1] if before else ""
+    history = before[:-1]
+    aligned = [
+        kept for kept in range(len(history), -1, -1)  # old lines still above the paste, "none lost" first
+        if (kept == len(history) or kept >= 3)
+        and (not kept or (bool(after) and after[0] == history[-kept]))
+        and after[:kept] == history[len(history) - kept:]
+    ]
+    echo = command_line.strip()
+    for kept in aligned:
+        if kept < len(after) and after[kept].startswith(prompt) and echo in after[kept]:
+            return after[kept:]
+    return after[aligned[0]:] if aligned else None
+
+
+def capture_output(
+    client: Any, before: list[str], timeout: float, max_bytes: int, command_line: str, stop: threading.Event
+) -> dict[str, Any] | None:
+    """Wait for the window to settle after a paste and return what appeared. Only reads. None: told to stop."""
+    prompt = before[-1] if before else ""
+    start = changed_at = time.monotonic()
+    current = before
+    while True:
+        if stop.wait(POLL_SECONDS):
+            return None
+        lines = client.read_lines()
+        now = time.monotonic()
+        if lines != current:
+            current, changed_at = lines, now
+        tail = current[-1] if current else ""
+        quiet = now - changed_at
+        # Text equal to `before` can mean "not started" or "identical output filled the scrollback": wait longer.
+        changed = current != before
+        same_prompt = tail == prompt and quiet >= (QUIET_SECONDS if changed else NEW_PROMPT_SECONDS)
+        complete = same_prompt or (changed and tail.endswith(PROMPT_ENDS) and quiet >= NEW_PROMPT_SECONDS)
+        if complete or now - start >= timeout:
+            break
+    added = new_lines(before, current, command_line)
+    note = "" if complete else "Still running or waiting for input when this was captured."
+    if added is None:
+        added = client.read_lines("screen")
+        note = "The start of this output is gone (screen cleared, full-screen program, or longer than the scrollback)."
+    elif complete and tail == prompt and len(added) > 1:
+        added = added[:-1]  # the fresh, empty prompt
+    output, truncated = limit_output("\n".join(added), max_bytes)
+    return {"output": output, "truncated": truncated, "note": note}
+
+
+def log_command(command: str, window_id: int) -> None:
+    """One line per sent command: time, "sent", window, command. A log failure never fails a send."""
+    path = os.environ.get("KITTY_RUN_LOG") or os.path.expanduser("~/.claude_commands.log")
+    shown = json.dumps(command, ensure_ascii=False) if "\n" in command or "\t" in command else command
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+            stream.write(f"{stamp}\tsent\twindow {window_id}\t{shown}\n")
+    except OSError:
+        pass
 
 
 class KittyClient:
@@ -485,6 +542,30 @@ class KittyClient:
             raise BridgeError("Activated Kitty window ID is not unique.", "target_ambiguous", 409)
         return matches[0]
 
+    def read_lines(self, extent: str = "all") -> list[str]:
+        """The window's text: scrollback and screen, or the visible screen only."""
+        return screen_lines(self._run(["get-text", "--match=id:" + str(self.window_id), "--extent=" + extent]))
+
+    def paste(self, command: str) -> None:
+        """Paste the command like a terminal paste, then press Enter.
+
+        Whatever is in the foreground of the window receives it: the local shell, a shell over ssh, or any program.
+        The text goes through stdin, never through the process list.
+        """
+        send = ["send-text", "--match=id:" + str(self.window_id), "--stdin"]
+        for index, piece in enumerate(utf8_chunks(command.encode("utf-8"), SEND_CHUNK_BYTES)):
+            try:
+                # "auto": bracketed only when the program in the window has asked for it, as with a real paste.
+                self._run(send + ["--bracketed-paste=auto"], input_data=piece)
+            except BridgeError as exc:
+                if index == 0:
+                    raise
+                raise BridgeError(str(exc) + " Part of the text is in the terminal; Enter was not sent.", "send_incomplete", 502) from exc
+        try:
+            self._run(send, input_data=b"\r")
+        except BridgeError as exc:
+            raise BridgeError(str(exc) + " The text was pasted but Enter may not have been sent.", "send_incomplete", 502) from exc
+
 
 class BridgeState:
     def __init__(
@@ -508,8 +589,8 @@ class BridgeState:
         self.active: dict[tuple[Any, ...], str] = {}
         # Tests inject a fake client; production builds one per job from the activation record.
         self._injected_client = client
-        # kitty_run.py processes of in-flight jobs, so a release can stop one.
-        self.procs: dict[str, subprocess.Popen] = {}
+        # Set to stop waiting for the output of an in-flight job (release).
+        self.stops: dict[str, threading.Event] = {}
         pending = self._read_pending()
         if pending:
             self._recover(pending)
@@ -542,7 +623,7 @@ class BridgeState:
             for job in recovered:
                 self.jobs[job.job_id] = job
                 self.active[("recovered", job.job_id)] = job.job_id
-        # kitty_run.py ran as a child of the old service and is gone with it. The command is never re-sent.
+        # The old service stopped waiting for these. A command is never re-sent.
         for job in recovered:
             self._finish(
                 job,
@@ -692,12 +773,7 @@ class BridgeState:
             )
 
     def submit(self, command: str, target: str | None = None) -> Job:
-        if not isinstance(command, str) or not command.strip():
-            raise BridgeError("Command must be a non-empty string.", "invalid_command", 400)
-        if "\x00" in command:
-            raise BridgeError("Shell commands cannot contain NUL characters.", "invalid_command", 400)
-        if len(command.encode("utf-8")) > int(self.config["max_command_bytes"]):
-            raise BridgeError("Command exceeds max_command_bytes.", "command_too_large", 413)
+        command = clean_command(command, int(self.config["max_command_bytes"]))
 
         # Fail closed unless the chosen shell was explicitly activated and is still alive.
         activation = choose_activation(read_activations(self.activation_path), target)
@@ -762,6 +838,7 @@ class BridgeState:
         truncated: bool | None = None,
         error: str = "",
         error_type: str = "",
+        note: str = "",
     ) -> bool:
         """Move a job to a terminal state and release the Runner. Idempotent; the command is never re-sent."""
         with self.lock:
@@ -776,6 +853,7 @@ class BridgeState:
                 job.output_truncated = truncated
             job.error = error
             job.error_type = error_type
+            job.note = note
             job.updated_at = time.time()
             held = [window for window, job_id in self.active.items() if job_id == job.job_id]
             if held:
@@ -789,55 +867,43 @@ class BridgeState:
             self._purge_results_locked()
             return True
 
-    def _run_with_kitty_run(self, job: Job, command: str) -> None:
-        script = kitty_run_script(self.config)
-        if not script.is_file():
-            self._finish(job, "aborted", error="kitty_run.py was not found at " + str(script) + ". Nothing was sent.", error_type="runner_unavailable")
-            return
-        timeout = int(self.config["timeout_seconds"])
-        argv = [sys.executable, "-I", str(script), "--to", "unix:" + job.socket, "--window", str(job.window_id),
-                "--shell-pid", str(job.shell_pid), "--stdin", "-t", str(timeout)]
-        try:
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=kitty_run_environment(self.config),
-            )
-        except OSError as exc:
-            self._finish(job, "aborted", error="Could not start kitty_run.py: " + str(exc) + ". Nothing was sent.", error_type="runner_unavailable")
-            return
+    def _run_with_paste(self, job: Job, command: str) -> None:
+        stop = threading.Event()
         with self.lock:
-            self.procs[job.job_id] = proc
-            if job.status not in TERMINAL_STATUSES:
-                job.status = "running"
-                job.updated_at = time.time()
+            if job.status in TERMINAL_STATUSES:
+                return  # released before anything was sent
+            self.stops[job.job_id] = stop
         try:
-            # The command goes in through stdin, never through the process list.
-            stdout, stderr = proc.communicate(command.encode("utf-8"), timeout=2 * timeout + 60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            self._finish(job, "lost", error="kitty_run.py did not return in time and was stopped. The command may have run; it was not re-run.", error_type="runner_stopped")
-            return
+            client = self._client_for(job.socket, job.window_id)
+            try:
+                before = client.read_lines()
+                client.paste(command)
+            except BridgeError as exc:
+                partly = exc.error_type == "send_incomplete"
+                self._finish(job, "lost" if partly else "aborted", error=str(exc) + ("" if partly else " Nothing was sent."), error_type=exc.error_type)
+                return
+            log_command(command, job.window_id)
+            with self.lock:
+                if job.status not in TERMINAL_STATUSES:
+                    job.status = "running"
+                    job.updated_at = time.time()
+            try:
+                result = capture_output(
+                    client, before, int(self.config["timeout_seconds"]), int(self.config["max_output_bytes"]),
+                    command.split("\n", 1)[0], stop,
+                )
+            except BridgeError as exc:
+                # The command is already in the terminal (it may even have closed the window).
+                result = {"output": "", "truncated": False, "note": "Output could not be read: " + str(exc)}
+            if result is not None:
+                self._finish(job, "completed", output=result["output"], truncated=result["truncated"], note=result["note"])
         finally:
             with self.lock:
-                self.procs.pop(job.job_id, None)
-        outcome = interpret_kitty_run(proc.returncode, stdout, stderr, int(self.config["max_output_bytes"]))
-        self._finish(
-            job,
-            outcome["status"],
-            output=outcome["output"],
-            exit_code=outcome["exit_code"],
-            truncated=outcome["truncated"],
-            error=outcome["error"],
-            error_type=outcome["error_type"],
-        )
+                self.stops.pop(job.job_id, None)
 
     def _watch(self, job: Job, command: str) -> None:
         try:
-            self._run_with_kitty_run(job, command)
+            self._run_with_paste(job, command)
         except Exception as exc:  # never leave the Runner reserved by a dead watcher thread
             self._finish(job, "lost", error="Internal watcher error: " + repr(exc)[:300], error_type="watcher_failed")
 
@@ -870,13 +936,12 @@ class BridgeState:
         with self.lock:
             jobs = [self.jobs[job_id] for job_id in self.active.values()]
             jobs = [job for job in jobs if not target or job.target == target]
-        # Stopping kitty_run.py frees the tab. The command itself keeps running in the terminal; the next run there is
-        # then refused as "window busy" until it ends. `force` is accepted for older clients and changes nothing.
+        # This only stops waiting. The command keeps running in the terminal. `force` is accepted for older clients.
         for job in jobs:
             with self.lock:
-                proc = self.procs.get(job.job_id)
-            if proc is not None:
-                proc.terminate()
+                stop = self.stops.get(job.job_id)
+            if stop is not None:
+                stop.set()
             self._finish(job, "released", error="Released manually.", error_type="released")
         return [job.job_id for job in jobs]
 
@@ -904,7 +969,6 @@ class BridgeState:
                 info = listing[window_id]
                 order = (socket_path, info["os_window"], info["tab"], window_id)
                 label = target_label(info, window_id)
-                busy = busy or info["at_prompt"] is False
             else:
                 continue
             found.append((order, {"id": target_id(record), "window_id": window_id, "label": label, "busy": busy}))
@@ -1076,8 +1140,6 @@ def doctor(config_path: Path) -> int:
     print("Config:", config_path)
     print("Token:", token_path, "(mode 0600; do not paste into logs)")
     print("Bridge:", "http://127.0.0.1:" + str(config["port"]))
-    script = kitty_run_script(config)
-    print("Runner:", str(script) + ("" if script.is_file() else " (NOT FOUND)"))
     try:
         targets = []
         for record in read_activations(config_path.parent / "active.json"):

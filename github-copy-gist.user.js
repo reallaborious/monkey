@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         GitHub: Copy Gist 1.0.4
+// @name         GitHub: Copy Gist 1.0.5
 // @namespace    local.github-copy-gist
-// @version      1.0.4
-// @description  Adds Copy and Open buttons next to .user.js files: the Gist raw URL when the file is in the repository's Gist, otherwise the raw GitHub URL.
+// @version      1.0.5
+// @description  Adds Copy and Open buttons next to .user.js files: the Gist raw URL when the file is in the repository's Gist, otherwise the raw GitHub URL if it opens without signing in.
 // @author       reallaborious
 // @match        https://github.com/*
 // @match        https://gist.github.com/*
@@ -14,6 +14,7 @@
 // @grant        GM_openInTab
 // @grant        GM_xmlhttpRequest
 // @connect      gist.githubusercontent.com
+// @connect      raw.githubusercontent.com
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
@@ -94,8 +95,9 @@
     return { url: rawGitHubUrl(head.repo, `refs/heads/${head.branch}/${encoded}`), badge: 'raw' };
   }
 
-  // ---- Gist lookup ----
-  // One HEAD request per Gist URL and page. Only HTTP 404 means "missing"; every other failure is an error.
+  // ---- URL lookup ----
+  // One cookie-less HEAD request per URL and page. Only HTTP 404 means "missing"; every other failure is an error.
+  // A raw GitHub URL of a private repository answers 404 without cookies, so it is never offered.
   const lookups = new Map();
 
   function lookup(url) {
@@ -115,7 +117,7 @@
         anonymous: true, // no cookies
         timeout: LOOKUP_TIMEOUT_MS,
         onload: (r) => {
-          if (r.finalUrl && !r.finalUrl.startsWith('https://gist.githubusercontent.com/')) done('error', 'unexpected redirect');
+          if (r.finalUrl && new URL(r.finalUrl).origin !== new URL(url).origin) done('error', 'unexpected redirect');
           else if (r.status >= 200 && r.status < 300) done('found');
           else if (r.status === 404) done('missing');
           else done('error', `HTTP ${r.status}`);
@@ -130,6 +132,14 @@
     return entry;
   }
 
+  // The result shown while a lookup is unfinished or has failed; null once it answered.
+  function unanswered(url) {
+    const { state, detail } = lookup(url);
+    if (state === 'checking') return { status: 'checking', badge: 'checking\u2026', title: `Checking ${url}` };
+    if (state !== 'error') return null;
+    return { status: 'error', retry: url, badge: 'lookup failed', title: `Lookup of ${url} failed (${detail}). Click to retry.` };
+  }
+
   // The single source of the URL used by both buttons.
   function destination({ fixed, repo, file, raw }) {
     if (fixed) return { status: 'ready', url: fixed, badge: 'Gist', title: fixed };
@@ -137,20 +147,21 @@
     let why = 'No Gist configured for this repository';
     if (gist) {
       const url = gistRawUrl(gist, file);
-      const { state, detail } = lookup(url);
-      if (state === 'checking') return { status: 'checking', badge: 'checking\u2026', title: `Checking ${url}` };
-      if (state === 'error') {
-        return { status: 'error', retry: url, badge: 'lookup failed', title: `Gist lookup failed (${detail}). Click to retry.` };
-      }
-      if (state === 'found') return { status: 'ready', url, badge: 'Gist', title: url };
+      const pending = unanswered(url);
+      if (pending) return pending;
+      if (lookup(url).state === 'found') return { status: 'ready', url, badge: 'Gist', title: url };
       why = 'Not found in the configured Gist';
     }
     if (!raw) return { status: 'unavailable', badge: 'no raw URL', title: `${why}. This page does not identify a branch and path.` };
-    return { status: 'ready', url: raw.url, badge: raw.badge, title: `${why}: ${raw.url}` };
+    const pending = unanswered(raw.url);
+    if (pending) return pending;
+    if (lookup(raw.url).state === 'found') return { status: 'ready', url: raw.url, badge: raw.badge, title: `${why}: ${raw.url}` };
+    const closed = 'The raw GitHub URL does not open without signing in (private repository or missing file)';
+    if (gist) return { status: 'unavailable', badge: 'not in Gist', title: `${why}. ${closed}.` };
+    return { status: 'setup', badge: 'set Gist URL', title: `${closed}. Click to set the Gist of ${repo}.` };
   }
 
-  function configureGist() {
-    const repo = pageRepo();
+  function configureGist(repo) {
     if (!repo.includes('/')) {
       window.alert('Open a GitHub repository to configure its gist.');
       return;
@@ -259,7 +270,9 @@
       const spec = b.isConnected && specs.get(b.parentElement);
       if (!spec) return;
       const dest = destination(spec);
-      if (dest.status === 'error') {
+      if (dest.status === 'setup') {
+        configureGist(spec.repo);
+      } else if (dest.status === 'error') {
         lookups.delete(dest.retry);
         render();
       } else if (dest.status !== 'ready') {
@@ -340,7 +353,7 @@
 
   // ---- driver ----
   if (location.hostname === 'github.com') {
-    GM_registerMenuCommand('Set repository gist URL', configureGist);
+    GM_registerMenuCommand('Set repository gist URL', () => configureGist(pageRepo()));
   }
   // Throttle, not debounce: some pages mutate constantly and would starve a debounced run.
   let timer = 0;

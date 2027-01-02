@@ -62,6 +62,9 @@ const both = (...urls) => ({ copy: urls, open: urls });
 const row = (href, text) => `<div class="react-directory-filename-column"><a href="${href}">${text}</a></div>`;
 const blobRow = (ref, path) => row(`/${REPO}/blob/${ref}/${path.split('/').map(encodeURIComponent).join('/')}`, path.split('/').pop());
 
+// The Gist has no such file; the raw GitHub URL is public.
+const notInGist = (url) => (url.startsWith('https://gist.') ? 404 : 200);
+
 const header = (file) => `
   <div class="file-path-section__x">
     <h3><a href="#diff-abc"><code>‎${file}‎</code></a></h3>
@@ -127,13 +130,57 @@ test('diff link without a copy button supports spaced filenames', () => {
   finally { dom.window.close(); }
 });
 
-test('a repository without a configured Gist gets raw buttons and makes no request', () => {
+test('a public repository without a configured Gist gets raw buttons and never asks the Gist host', () => {
   const { dom, use, badges, requests } = run('/someone/else', row('/someone/else/blob/main/a.user.js', 'a.user.js'));
   try {
     assert.deepEqual(badges(), ['raw']);
     assert.deepEqual(use(), both(rawUrl('main/a.user.js', 'someone/else')));
-    assert.equal(requests.length, 0);
+    assert.deepEqual(requests.map((r) => r.url), [rawUrl('main/a.user.js', 'someone/else')]);
   } finally { dom.window.close(); }
+});
+
+test('private repository without a Gist: no raw URL, a click asks for the Gist and then uses it', () => {
+  const settings = new Map();
+  const t = run(`/${REPO}`, blobRow('main', FILE), { settings, reply: (url) => (url.startsWith('https://gist.') ? 200 : 404) });
+  try {
+    assert.deepEqual(t.badges(), ['set Gist URL']);
+    assert.deepEqual(t.urls(), ['']);
+    let asked = 0;
+    t.w.prompt = () => { asked++; return GIST_PAGE; };
+    t.w.document.querySelector('[data-action="open"]').click();
+    assert.equal(asked, 1);
+    assert.deepEqual([t.copied.length, t.opened.length], [0, 0]);
+    assert.deepEqual(settings, new Map([[`gist:${REPO}`, GIST]]));
+    assert.deepEqual(t.badges(), ['Gist']);
+    assert.deepEqual(t.use(), both(gistRawUrl(FILE)));
+  } finally { t.dom.window.close(); }
+});
+
+test('private repository with a Gist: the Gist URL, without asking for the raw URL', () => {
+  const t = run(`/${REPO}`, blobRow('main', FILE), { reply: (url) => (url.startsWith('https://gist.') ? 200 : 404) });
+  try {
+    assert.deepEqual(t.use(), both(gistRawUrl(FILE)));
+    assert.deepEqual(t.requests.map((r) => r.url), [gistRawUrl(FILE)]);
+  } finally { t.dom.window.close(); }
+});
+
+test('private repository, file not in the Gist: no URL', () => {
+  const t = run(`/${REPO}`, blobRow('main', FILE), { reply: () => 404 });
+  try {
+    assert.deepEqual(t.badges(), ['not in Gist']);
+    assert.deepEqual(t.use(), both());
+  } finally { t.dom.window.close(); }
+});
+
+test('a failed raw lookup gives no URL and can be retried', () => {
+  let fail = true;
+  const t = run(`/${REPO}`, blobRow('main', FILE), { settings: new Map(), reply: () => (fail ? 500 : 200) });
+  try {
+    assert.deepEqual(t.badges(), ['lookup failed']);
+    fail = false;
+    t.w.document.querySelector('[data-action="copy"]').click();
+    assert.deepEqual(t.use(), both(rawUrl(`main/${FILE}`)));
+  } finally { t.dom.window.close(); }
 });
 
 test('menu configures and clears the current repository without affecting other repositories', () => {
@@ -183,7 +230,7 @@ const NESTED = [
 ];
 for (const [status, label] of [[200, 'Gist'], [404, 'raw']]) {
   test(`both buttons, nested paths and slash branches: ${label}`, () => {
-    const { dom, use, badges, requests, opened } = run(`/${REPO}`, NESTED.map(([ref, path]) => blobRow(ref, path)).join(''), { reply: () => status });
+    const { dom, use, badges, requests, opened } = run(`/${REPO}`, NESTED.map(([ref, path]) => blobRow(ref, path)).join(''), { reply: (url) => (status === 404 ? notInGist(url) : status) });
     try {
       const expected = NESTED.map(([ref, path]) => (status === 200
         ? gistRawUrl(path.split('/').pop())
@@ -196,7 +243,7 @@ for (const [status, label] of [[200, 'Gist'], [404, 'raw']]) {
   });
 
   test(`blob page: both buttons use the viewed ref and path: ${label}`, () => {
-    const { dom, use } = run(`/${REPO}/blob/feature/x/a%20dir/${FILE}`, '<div><button aria-label="Copy path"></button></div>', { reply: () => status });
+    const { dom, use } = run(`/${REPO}/blob/feature/x/a%20dir/${FILE}`, '<div><button aria-label="Copy path"></button></div>', { reply: (url) => (status === 404 ? notInGist(url) : status) });
     try { assert.deepEqual(use(), both(status === 200 ? gistRawUrl(FILE) : rawUrl(`feature/x/a%20dir/${FILE}`))); }
     finally { dom.window.close(); }
   });
@@ -204,7 +251,7 @@ for (const [status, label] of [[200, 'Gist'], [404, 'raw']]) {
 
 test('a permalink is labelled as pinned to a commit', () => {
   const sha = 'a'.repeat(40);
-  const { dom, badges, urls } = run(`/${REPO}`, blobRow(sha, FILE), { reply: () => 404 });
+  const { dom, badges, urls } = run(`/${REPO}`, blobRow(sha, FILE), { reply: notInGist });
   try {
     assert.deepEqual(badges(), ['raw @commit']);
     assert.deepEqual(urls(), [rawUrl(`${sha}/${FILE}`)]);
@@ -222,7 +269,7 @@ for (const [markup, head] of [['classic', classicHead], ['React', reactHead]]) {
     test(`pull request diff (${markup}), fork head and nested path: ${label}`, () => {
       const path = 'src/a dir/x.user.js';
       const raw = rawUrl('refs/heads/feature/y/src/a%20dir/x.user.js', 'fork-owner/example-repo');
-      const { dom, use } = run(`/${REPO}/pull/1/files`, head('fork-owner/example-repo', 'feature/y') + diff(path), { reply: () => status });
+      const { dom, use } = run(`/${REPO}/pull/1/files`, head('fork-owner/example-repo', 'feature/y') + diff(path), { reply: (url) => (status === 404 ? notInGist(url) : status) });
       try { assert.deepEqual(use(), both(status === 200 ? gistRawUrl('x.user.js') : raw)); } finally { dom.window.close(); }
     });
   }
@@ -230,7 +277,7 @@ for (const [markup, head] of [['classic', classicHead], ['React', reactHead]]) {
 
 test('renamed file in a diff link uses the new path', () => {
   const { dom, urls } = run(`/${REPO}/pull/1/files`,
-    `${classicHead(REPO, 'topic')}<a href="#diff-a">old/a.user.js → new/b.user.js</a>`, { reply: () => 404 });
+    `${classicHead(REPO, 'topic')}<a href="#diff-a">old/a.user.js → new/b.user.js</a>`, { reply: notInGist });
   try { assert.deepEqual(urls(), [rawUrl('refs/heads/topic/new/b.user.js')]); } finally { dom.window.close(); }
 });
 
@@ -253,13 +300,13 @@ for (const failure of FAILURES) {
   test(`lookup failure ${JSON.stringify(failure)}: no fallback, both buttons retry`, () => {
     for (const action of ['copy', 'open']) {
       for (const [status, expected] of [[200, gistRawUrl(FILE)], [404, rawUrl(`main/${FILE}`)]]) {
-        const t = run(`/${REPO}`, blobRow('main', FILE), { reply: (_url, n) => (n === 1 ? failure : status) });
+        const t = run(`/${REPO}`, blobRow('main', FILE), { reply: (url, n) => (n === 1 ? failure : status === 404 ? notInGist(url) : status) });
         try {
           assert.deepEqual(t.badges(), ['lookup failed']);
           assert.deepEqual(t.urls(), ['']);
           t.w.document.querySelector(`[data-action="${action}"]`).click();
           assert.deepEqual([t.copied.length, t.opened.length], [0, 0]);
-          assert.equal(t.requests.length, 2);
+          assert.equal(t.requests.length, status === 404 ? 3 : 2);
           assert.deepEqual(t.use(), both(expected));
         } finally { t.dom.window.close(); }
       }
@@ -274,8 +321,11 @@ test('buttons are disabled while checking and update when the answer arrives', a
     assert.deepEqual(t.use(), both());
     t.requests[0].onload({ status: 404 });
     await t.settle();
+    assert.deepEqual(t.badges(), ['checking…']); // now checking the raw URL
+    t.requests[1].onload({ status: 200 });
+    await t.settle();
     assert.deepEqual(t.use(), both(rawUrl(`main/${FILE}`)));
-    assert.equal(t.requests.length, 1);
+    assert.equal(t.requests.length, 2);
   } finally { t.dom.window.close(); }
 });
 
@@ -297,7 +347,7 @@ test('one request per URL and no DOM writes once settled', async () => {
 
 test('repeated navigation: fresh lookups, no duplicates, no stale URL', async () => {
   let status = 200;
-  const t = run(`/${REPO}/tree/main`, blobRow('main', FILE), { reply: () => status });
+  const t = run(`/${REPO}/tree/main`, blobRow('main', FILE), { reply: (url) => (status === 404 ? notInGist(url) : status) });
   const go = async (path, html) => {
     t.w.history.pushState({}, '', path);
     t.w.document.body.innerHTML = html;
@@ -315,7 +365,7 @@ test('repeated navigation: fresh lookups, no duplicates, no stale URL', async ()
       assert.equal(t.groups().length, 1);
       assert.deepEqual(t.use(), both(gistRawUrl(FILE)));
     }
-    assert.equal(t.requests.length, 7);
+    assert.equal(t.requests.length, 10);
   } finally { t.dom.window.close(); }
 });
 
@@ -355,6 +405,8 @@ test('a late answer for the previous page does not change the current one', asyn
     await t.settle();
     assert.deepEqual(t.badges(), ['checking…']);
     t.requests[1].onload({ status: 404 });
+    await t.settle();
+    t.requests[2].onload({ status: 200 });
     await t.settle();
     assert.deepEqual(t.use(), both(rawUrl('dev/new.user.js')));
   } finally { t.dom.window.close(); }

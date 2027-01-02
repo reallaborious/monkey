@@ -26,7 +26,7 @@
   // ---- settings ----
   const GIST_PAGE_RE = /^https:\/\/gist\.github\.com\/([\w-]+\/[\da-f]{20,})\/?$/i;
   const gistKey = (repo) => `gist:${repo.toLowerCase()}`;
-  const PUBLISHED_RE = /\.user\.js$/i; // only these files are pushed to the gist
+  const PUBLISHED_RE = /\.user\.js$/i; // userscripts only: also the files looked up in the repository's Gist
   const DONE_LABEL = 'Copied!';
   const DONE_MS = 1500;
   const LOOKUP_TIMEOUT_MS = 10000;

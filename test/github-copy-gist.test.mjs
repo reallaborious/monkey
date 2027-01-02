@@ -50,14 +50,51 @@ test('diff header: one button after the copy button, copies the gist link', () =
 });
 
 test('file view uses the URL for the file name', () => {
-  const { dom, buttons } = run(`/${REPO}/blob/main/${FILE}`, '<div><button aria-label="Copy path"></button></div>');
-  try { assert.deepEqual(buttons().map((b) => b.dataset.url), [gistRawUrl(FILE)]); } finally { dom.window.close(); }
+  const file = ' file  name.user.js';
+  const path = `/${REPO}/blob/main/a%20folder/${encodeURIComponent(file)}`;
+  const { dom, buttons } = run(path, '<div><button aria-label="Copy path"></button></div>');
+  try { assert.deepEqual(buttons().map((b) => b.dataset.url), [gistRawUrl(file)]); } finally { dom.window.close(); }
 });
 
 test('file list: button for published scripts only', () => {
   const row = (f) => `<div class="react-directory-filename-column"><div><a href="/${REPO}/blob/main/${f}">${f}</a></div></div>`;
   const { dom, buttons } = run(`/${REPO}`, row(FILE) + row('package.json'));
   try { assert.deepEqual(buttons().map((b) => b.dataset.url), [gistRawUrl(FILE)]); } finally { dom.window.close(); }
+});
+
+test('nested blob links preserve spaces and decode the filename once', () => {
+  const files = [' two  spaces.user.js', 'literal%20text.user.js', '100% ready.user.js'];
+  const rows = files.map((file) => `<div class="react-directory-filename-column">
+    <a href="/${REPO}/blob/main/a%20folder/nested/${encodeURIComponent(file)}">${file}</a>
+  </div>`).join('');
+  const { dom, copied, buttons } = run(`/${REPO}`, rows);
+  try {
+    assert.equal(buttons().length, files.length);
+    for (const button of buttons()) button.click();
+    assert.deepEqual(copied, files.map((file) => ({ value: gistRawUrl(file), type: 'text/plain' })));
+  } finally { dom.window.close(); }
+});
+
+test('blob links verify the filename even with a malformed percent escape', () => {
+  const path = `/${REPO}/blob/main`;
+  const literal = 'literal%ZZ.user.js';
+  const links = `
+    <a href="${path}/broken%ZZ.user.js">other.user.js</a>
+    <a href="${path}/folder%2F${FILE}">${FILE}</a>
+    <a href="${path}/different%20name.user.js">display name.user.js</a>
+    <a href="${path}/${literal}">${literal}</a>
+    <a href="${path}/${FILE}">${FILE}</a>`;
+  const { dom, buttons } = run(`/${REPO}`, links);
+  try {
+    assert.deepEqual(buttons().map((button) => button.dataset.url), [gistRawUrl(literal), gistRawUrl(FILE)]);
+  } finally { dom.window.close(); }
+});
+
+test('diff link without a copy button supports spaced filenames', () => {
+  const file = 'review this.user.js';
+  const { dom, buttons } = run(`/${REPO}/pull/1/files`, `<a href="#diff-abc">folder/${file}</a>`);
+  try { assert.deepEqual(buttons().map((button) => button.dataset.url), [gistRawUrl(file)]); }
+  finally { dom.window.close(); }
 });
 
 test('other repositories get no button', () => {

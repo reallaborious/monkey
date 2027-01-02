@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         GitHub: Copy Gist 1.0.2
+// @name         GitHub: Copy Gist 1.0.3
 // @namespace    local.github-copy-gist
-// @version      1.0.2
+// @version      1.0.3
 // @description  Adds a "Copy gist" button next to file names (diffs, file view, file lists, gist pages). One click copies the raw gist link of that script.
 // @author       reallaborious
 // @match        https://github.com/*
@@ -34,16 +34,16 @@
   const SKIP_SEL = '.markdown-body, [role="tree"], [role="menu"], .blob-code';
 
   // GitHub wraps file names in invisible direction marks (U+200E)
-  const clean = (s) => (s || '').replace(/[​-‏‪-‮⁦-⁩]/g, '').replace(/\s+/g, ' ').trim();
-  const baseName = (path) => clean(path).split('/').pop();
+  const stripDirectionMarks = (s) => (s || '').replace(/[​-‏‪-‮⁦-⁩]/g, '');
+  const clean = (s) => stripDirectionMarks(s).replace(/\s+/g, ' ').trim();
+  const baseName = (path) => stripDirectionMarks(path).split('/').pop().trim();
 
   const rawUrl = (gist, file) => {
     const [owner, id] = gist.split('/');
     return `https://gist.githubusercontent.com/${owner}/${id}/raw/${encodeURIComponent(file)}`;
   };
 
-  function linkFor(repo, path) {
-    const file = baseName(path);
+  function linkFor(repo, file) {
     if (!repo || !PUBLISHED_RE.test(file)) return null;
     const gist = GM_getValue(gistKey(repo), '');
     return gist ? rawUrl(gist, file) : null;
@@ -51,6 +51,18 @@
 
   const segs = (pathname) => pathname.split('/').filter(Boolean);
   const pageRepo = () => segs(location.pathname).slice(0, 2).join('/');
+
+  function blobFileName(parts) {
+    if (parts[2] !== 'blob' || parts.length < 5) return '';
+    const segment = parts[parts.length - 1];
+    // Split first so an encoded slash cannot turn part of a filename into a path.
+    try {
+      const name = decodeURIComponent(segment);
+      return name.includes('/') ? '' : name;
+    } catch {
+      return segment;
+    }
+  }
 
   function configureGist() {
     const repo = pageRepo();
@@ -89,18 +101,15 @@
   function fromCopyButtons(add, covered) {
     for (const copy of document.querySelectorAll('button, clipboard-copy')) {
       if (copy.classList.contains(BTN_CLASS) || copy.closest(SKIP_SEL) || !COPY_RE.test(labelOf(copy))) continue;
-      let name = copy.getAttribute('value'); // classic markup: <clipboard-copy value="path">
+      let name = baseName(copy.getAttribute('value')); // classic markup: <clipboard-copy value="path">
       let link = null;
       // React markup: the name is a sibling heading / link of the button
       for (let box = copy.parentElement, i = 0; box && i < 3; box = box.parentElement, i++) {
         link = box.querySelector('a[href*="#diff-"]');
         if (link || box.matches('[class*="file-path-section"], .file-info')) break;
       }
-      if (!name && link) name = link.textContent;
-      const p = segs(location.pathname);
-      if (!name && p[2] === 'blob') {
-        try { name = decodeURIComponent(p[p.length - 1]); } catch (e) { name = p[p.length - 1]; }
-      }
+      if (!name && link) name = baseName(link.textContent);
+      if (!name) name = blobFileName(segs(location.pathname));
       const url = name && linkFor(pageRepo(), name);
       if (!url) continue;
       if (link) covered.add(link);
@@ -118,12 +127,11 @@
       let target;
       try { target = new URL(a.getAttribute('href'), location.href); } catch (e) { continue; }
       if (target.origin !== 'https://github.com') continue;
-      const text = clean(a.textContent);
-      if (!PUBLISHED_RE.test(text) || text.includes(' ')) continue;
+      const text = baseName(a.textContent);
       const parts = segs(target.pathname);
-      const isBlob = parts[2] === 'blob';
-      if (isBlob && baseName(text) !== parts[parts.length - 1]) continue;
-      const url = linkFor(parts.slice(0, 2).join('/') || pageRepo(), text);
+      const file = parts[2] === 'blob' ? blobFileName(parts) : text;
+      if (file.trim() !== text) continue;
+      const url = linkFor(parts.slice(0, 2).join('/') || pageRepo(), file);
       if (!url) continue;
       // file list: the cell around the name truncates its content, so the button goes to the end of the column
       const column = a.closest('.react-directory-filename-column');

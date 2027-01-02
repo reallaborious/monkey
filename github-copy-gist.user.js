@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         GitHub: Copy Gist 1.0.3
+// @name         GitHub: Copy Gist 1.0.4
 // @namespace    local.github-copy-gist
-// @version      1.0.3
-// @description  Adds a "Copy gist" button next to file names (diffs, file view, file lists, gist pages). One click copies the raw gist link of that script.
+// @version      1.0.4
+// @description  Adds Copy and Open buttons next to .user.js files: the Gist raw URL when the file is in the repository's Gist, otherwise the raw GitHub URL.
 // @author       reallaborious
 // @match        https://github.com/*
 // @match        https://gist.github.com/*
@@ -11,6 +11,9 @@
 // @updateURL    https://raw.githubusercontent.com/reallaborious/monkey/main/github-copy-gist.user.js
 // @downloadURL  https://raw.githubusercontent.com/reallaborious/monkey/main/github-copy-gist.user.js
 // @grant        GM_setClipboard
+// @grant        GM_openInTab
+// @grant        GM_xmlhttpRequest
+// @connect      gist.githubusercontent.com
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
@@ -23,12 +26,13 @@
   // ---- settings ----
   const GIST_PAGE_RE = /^https:\/\/gist\.github\.com\/([\w-]+\/[\da-f]{20,})\/?$/i;
   const gistKey = (repo) => `gist:${repo.toLowerCase()}`;
-  const PUBLISHED_RE = /\.user\.js$/i; // only these files are pushed to the gist
-  const LABEL = 'Copy gist';
+  const PUBLISHED_RE = /\.user\.js$/i; // userscripts only: also the files looked up in the repository's Gist
   const DONE_LABEL = 'Copied!';
   const DONE_MS = 1500;
+  const LOOKUP_TIMEOUT_MS = 10000;
   const POLL_MS = 1500;                // safety net: re-run without DOM changes
   const BTN_CLASS = 'gh-copy-gist-btn';
+  const GROUP_CLASS = 'gh-copy-gist-group';
 
   const COPY_RE = /^copy (file ?name|file path|path)\b/i;
   const SKIP_SEL = '.markdown-body, [role="tree"], [role="menu"], .blob-code';
@@ -38,16 +42,11 @@
   const clean = (s) => stripDirectionMarks(s).replace(/\s+/g, ' ').trim();
   const baseName = (path) => stripDirectionMarks(path).split('/').pop().trim();
 
-  const rawUrl = (gist, file) => {
+  const gistRawUrl = (gist, file) => {
     const [owner, id] = gist.split('/');
     return `https://gist.githubusercontent.com/${owner}/${id}/raw/${encodeURIComponent(file)}`;
   };
-
-  function linkFor(repo, file) {
-    if (!repo || !PUBLISHED_RE.test(file)) return null;
-    const gist = GM_getValue(gistKey(repo), '');
-    return gist ? rawUrl(gist, file) : null;
-  }
+  const rawGitHubUrl = (repo, refAndPath) => `https://raw.githubusercontent.com/${repo}/${refAndPath}`;
 
   const segs = (pathname) => pathname.split('/').filter(Boolean);
   const pageRepo = () => segs(location.pathname).slice(0, 2).join('/');
@@ -62,6 +61,92 @@
     } catch {
       return segment;
     }
+  }
+
+  // ---- raw GitHub URL ----
+  // Blob URLs: "<ref>/<path>" is reused unsplit, so branch names containing "/" need no guessing.
+  function rawFromBlob(pathname) {
+    const [, owner, repo, , ...rest] = pathname.split('/');
+    const pinned = /^[0-9a-f]{40}$/i.test(rest[0]);
+    return { url: rawGitHubUrl(`${owner}/${repo}`, rest.join('/')), badge: pinned ? 'raw @commit' : 'raw' };
+  }
+
+  // Pull request head, read from the page header: classic markup, then React markup.
+  function pullHead() {
+    if (segs(location.pathname)[2] !== 'pull') return null;
+    let link = document.querySelector('.commit-ref.head-ref a[href*="/tree/"]');
+    for (const box of link ? [] : document.querySelectorAll('[class*="branches__"]')) {
+      const links = box.querySelectorAll('a[data-component="BranchName"]'); // base, head
+      if (links.length === 2) { link = links[1]; break; }
+    }
+    if (!link) return null;
+    const m = new URL(link.getAttribute('href'), location.href).pathname.match(/^\/([^/]+\/[^/]+)\/tree\/(.+)$/);
+    return m ? { repo: m[1], branch: m[2] } : null;
+  }
+
+  // null when the page does not identify both the branch and the full path.
+  function rawFromDiff(el, text, file) {
+    const listed = el.closest('[data-path]')?.getAttribute('data-path');
+    const path = stripDirectionMarks(listed || text).split('\u2192').pop().trim(); // renames: "old \u2192 new"
+    const head = pullHead();
+    if (!head || path.includes('\u2026') || baseName(path) !== file) return null;
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    return { url: rawGitHubUrl(head.repo, `refs/heads/${head.branch}/${encoded}`), badge: 'raw' };
+  }
+
+  // ---- Gist lookup ----
+  // One HEAD request per Gist URL and page. Only HTTP 404 means "missing"; every other failure is an error.
+  const lookups = new Map();
+
+  function lookup(url) {
+    let entry = lookups.get(url);
+    if (entry) return entry;
+    entry = { state: 'checking', detail: '' };
+    lookups.set(url, entry);
+    const done = (state, detail = '') => {
+      if (entry.state !== 'checking') return;
+      Object.assign(entry, { state, detail });
+      schedule();
+    };
+    try {
+      GM_xmlhttpRequest({
+        method: 'HEAD',
+        url,
+        anonymous: true, // no cookies
+        timeout: LOOKUP_TIMEOUT_MS,
+        onload: (r) => {
+          if (r.finalUrl && !r.finalUrl.startsWith('https://gist.githubusercontent.com/')) done('error', 'unexpected redirect');
+          else if (r.status >= 200 && r.status < 300) done('found');
+          else if (r.status === 404) done('missing');
+          else done('error', `HTTP ${r.status}`);
+        },
+        onerror: () => done('error', 'network error'),
+        ontimeout: () => done('error', 'timed out'),
+        onabort: () => done('error', 'aborted'),
+      });
+    } catch (e) {
+      done('error', 'request not started');
+    }
+    return entry;
+  }
+
+  // The single source of the URL used by both buttons.
+  function destination({ fixed, repo, file, raw }) {
+    if (fixed) return { status: 'ready', url: fixed, badge: 'Gist', title: fixed };
+    const gist = GM_getValue(gistKey(repo), '');
+    let why = 'No Gist configured for this repository';
+    if (gist) {
+      const url = gistRawUrl(gist, file);
+      const { state, detail } = lookup(url);
+      if (state === 'checking') return { status: 'checking', badge: 'checking\u2026', title: `Checking ${url}` };
+      if (state === 'error') {
+        return { status: 'error', retry: url, badge: 'lookup failed', title: `Gist lookup failed (${detail}). Click to retry.` };
+      }
+      if (state === 'found') return { status: 'ready', url, badge: 'Gist', title: url };
+      why = 'Not found in the configured Gist';
+    }
+    if (!raw) return { status: 'unavailable', badge: 'no raw URL', title: `${why}. This page does not identify a branch and path.` };
+    return { status: 'ready', url: raw.url, badge: raw.badge, title: `${why}: ${raw.url}` };
   }
 
   function configureGist() {
@@ -85,6 +170,7 @@
     } else {
       GM_deleteValue(key);
     }
+    lookups.clear();
     render();
   }
 
@@ -95,28 +181,33 @@
   }
 
   // ---- where the buttons go ----
-  // Each collector calls add(node, url, mode): the button is placed right after `node`, or at its end (mode 'append').
+  // Each collector calls add(node, spec, mode): the buttons are placed right after `node`, or at its end (mode 'append').
 
   // 1. Next to GitHub's "copy file name / path" button (diff headers, file view).
   function fromCopyButtons(add, covered) {
     for (const copy of document.querySelectorAll('button, clipboard-copy')) {
       if (copy.classList.contains(BTN_CLASS) || copy.closest(SKIP_SEL) || !COPY_RE.test(labelOf(copy))) continue;
-      let name = baseName(copy.getAttribute('value')); // classic markup: <clipboard-copy value="path">
+      const value = stripDirectionMarks(copy.getAttribute('value')).trim(); // classic markup: <clipboard-copy value="path">
+      let name = baseName(value);
       let link = null;
       // React markup: the name is a sibling heading / link of the button
       for (let box = copy.parentElement, i = 0; box && i < 3; box = box.parentElement, i++) {
         link = box.querySelector('a[href*="#diff-"]');
         if (link || box.matches('[class*="file-path-section"], .file-info')) break;
       }
+      const parts = segs(location.pathname);
+      const viewed = blobFileName(parts);
       if (!name && link) name = baseName(link.textContent);
-      if (!name) name = blobFileName(segs(location.pathname));
-      const url = name && linkFor(pageRepo(), name);
-      if (!url) continue;
+      if (!name) name = viewed;
+      if (!PUBLISHED_RE.test(name)) continue;
       if (link) covered.add(link);
+      let raw = null;
+      if (parts[2] !== 'blob') raw = rawFromDiff(copy, value || link?.textContent || '', name);
+      else if (viewed === name) raw = rawFromBlob(location.pathname);
       // keep GitHub's tooltip directly behind its button
       const next = copy.nextElementSibling;
       const tip = next && next.matches('[data-component="Tooltip"], tool-tip, [role="tooltip"]') ? next : copy;
-      add(tip, url);
+      add(tip, { repo: pageRepo(), file: name, raw });
     }
   }
 
@@ -129,14 +220,15 @@
       if (target.origin !== 'https://github.com') continue;
       const text = baseName(a.textContent);
       const parts = segs(target.pathname);
-      const file = parts[2] === 'blob' ? blobFileName(parts) : text;
-      if (file.trim() !== text) continue;
-      const url = linkFor(parts.slice(0, 2).join('/') || pageRepo(), file);
-      if (!url) continue;
+      const isBlob = parts[2] === 'blob';
+      const file = isBlob ? blobFileName(parts) : text;
+      if (file.trim() !== text || !PUBLISHED_RE.test(file)) continue;
+      const raw = isBlob ? rawFromBlob(target.pathname) : rawFromDiff(a, a.textContent, file);
+      const spec = { repo: parts.slice(0, 2).join('/') || pageRepo(), file, raw };
       // file list: the cell around the name truncates its content, so the button goes to the end of the column
       const column = a.closest('.react-directory-filename-column');
-      if (column) add(column, url, 'append');
-      else add(a, url);
+      if (column) add(column, spec, 'append');
+      else add(a, spec);
     }
   }
 
@@ -146,45 +238,95 @@
     if (!owner || !/^[0-9a-f]{20,}$/i.test(id || '')) return;
     for (const el of document.querySelectorAll('.gist-blob-name')) {
       const file = clean(el.textContent);
-      if (file) add(el.closest('a') || el, rawUrl(`${owner}/${id}`, file));
+      if (file) add(el.closest('a') || el, { file, fixed: gistRawUrl(`${owner}/${id}`, file) });
     }
   }
 
-  // ---- button ----
-  function makeButton() {
+  // ---- buttons ----
+  const specs = new WeakMap(); // groups created by this instance -> what they point to
+
+  function makeButton(label, action) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = BTN_CLASS + ' btn btn-sm';
-    b.textContent = LABEL;
-    b.style.cssText =
-      'flex:none;white-space:nowrap;margin-left:8px;padding:0 8px;font-size:12px;line-height:22px;position:relative;z-index:1';
+    b.dataset.action = action;
+    b.textContent = label;
+    b.style.cssText = 'padding:0 8px;font-size:12px;line-height:22px';
     b.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation(); // rows and headers react to clicks
-      GM_setClipboard(b.dataset.url, 'text/plain');
-      b.textContent = DONE_LABEL;
-      clearTimeout(b.resetTimer);
-      b.resetTimer = setTimeout(() => { b.textContent = LABEL; }, DONE_MS);
+      render(); // the page may have changed since the last run
+      const spec = b.isConnected && specs.get(b.parentElement);
+      if (!spec) return;
+      const dest = destination(spec);
+      if (dest.status === 'error') {
+        lookups.delete(dest.retry);
+        render();
+      } else if (dest.status !== 'ready') {
+        return;
+      } else if (action === 'open') {
+        GM_openInTab(dest.url, false);
+      } else {
+        GM_setClipboard(dest.url, 'text/plain');
+        b.textContent = DONE_LABEL;
+        clearTimeout(b.resetTimer);
+        b.resetTimer = setTimeout(() => { b.textContent = label; }, DONE_MS);
+      }
     });
     return b;
   }
 
+  function makeGroup() {
+    const group = document.createElement('span');
+    group.className = GROUP_CLASS;
+    group.style.cssText =
+      'display:inline-flex;flex:none;align-items:center;gap:4px;white-space:nowrap;margin-left:8px;position:relative;z-index:1';
+    const badge = document.createElement('span');
+    badge.className = 'gh-copy-gist-dest';
+    badge.style.cssText = 'font-size:12px;font-weight:400;opacity:.75';
+    group.append(makeButton('Copy', 'copy'), makeButton('Open', 'open'), badge);
+    return group;
+  }
+
+  // Writes only when the destination changed, so "Copied!" survives re-renders.
+  function paint(group, spec) {
+    const dest = destination(spec);
+    const state = JSON.stringify(dest);
+    if (group.dataset.state === state) return;
+    group.dataset.state = state;
+    group.dataset.url = dest.url || '';
+    const [copy, open, badge] = group.children;
+    clearTimeout(copy.resetTimer);
+    copy.textContent = 'Copy';
+    for (const b of [copy, open]) {
+      b.disabled = dest.status === 'checking' || dest.status === 'unavailable';
+      b.title = dest.title;
+    }
+    open.hidden = !PUBLISHED_RE.test(spec.file); // gist pages also list other files
+    badge.textContent = dest.badge;
+    badge.title = dest.title;
+  }
+
   // Idempotent: writes to the DOM only when something is missing or outdated.
+  let renderedPath = location.pathname;
   function render() {
+    if (location.pathname !== renderedPath) { // navigation: look everything up again
+      renderedPath = location.pathname;
+      lookups.clear();
+    }
     const wanted = new Set();
-    const add = (node, url, mode) => {
-      let b = mode === 'append' ? node.lastElementChild : node.nextElementSibling;
-      if (!b || !b.classList.contains(BTN_CLASS)) {
-        b = makeButton();
-        if (mode === 'append') node.appendChild(b);
-        else node.after(b);
+    const add = (node, spec, mode) => {
+      let group = mode === 'append' ? node.lastElementChild : node.nextElementSibling;
+      if (!group?.classList.contains(GROUP_CLASS) || !specs.has(group)) {
+        // a group without a spec is a dead copy restored from a page snapshot
+        if (group?.classList.contains(GROUP_CLASS)) group.remove();
+        group = makeGroup();
+        if (mode === 'append') node.appendChild(group);
+        else node.after(group);
       }
-      if (b.dataset.url !== url) { // React reuses headers for other files
-        b.dataset.url = url;
-        b.title = url;
-        b.textContent = LABEL;
-      }
-      wanted.add(b);
+      specs.set(group, spec);
+      paint(group, spec);
+      wanted.add(group);
     };
     if (location.hostname === 'gist.github.com') {
       fromGistPage(add);
@@ -193,7 +335,7 @@
       fromCopyButtons(add, covered);
       fromFileLinks(add, covered);
     }
-    document.querySelectorAll('.' + BTN_CLASS).forEach((b) => { if (!wanted.has(b)) b.remove(); });
+    document.querySelectorAll('.' + GROUP_CLASS).forEach((g) => { if (!wanted.has(g)) g.remove(); });
   }
 
   // ---- driver ----

@@ -4,13 +4,6 @@ import { fileURLToPath } from 'node:url';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-export const GIST_OWNER = process.env.GIST_OWNER || 'reallaborious';
-export const GIST_ID = process.env.GIST_ID || '';
-
-export function gistRawUrl(file) {
-  return 'https://gist.githubusercontent.com/' + GIST_OWNER + '/' + GIST_ID + '/raw/' + encodeURIComponent(file);
-}
-
 export function listScripts() {
   return readdirSync(ROOT).filter((f) => f.endsWith('.user.js')).sort();
 }
@@ -66,44 +59,6 @@ export function stripVersion(code) {
   return code
     .replace(/^([ \t]*\/\/[ \t]*@version[ \t]+)[^\r\n]+/m, '$1')
     .replace(/^([ \t]*\/\/[ \t]*@name[ \t]+)(.*?)[ \t]+\d+(?:\.\d+)*[ \t]*$/m, '$1$2');
-}
-
-// ---------- shared code blocks ----------
-// A script marks a region it wants generated from shared/<name>.js:
-//     // >>> shared:<name>
-//     ...anything (replaced)...
-//     // <<< shared:<name>
-// The shared file is inserted verbatim, re-indented to the marker's indentation.
-
-export const SHARED_DIR = join(ROOT, 'shared');
-const SHARED_BEGIN_RE = /^([ \t]*)\/\/ >>> shared:([\w-]+)\b.*$/;
-
-export function readShared(name) {
-  return readFileSync(join(SHARED_DIR, name + '.js'), 'utf8').replace(/\s+$/, '');
-}
-
-/** Regenerate every shared region in code. Returns { code, names } (names = shared blocks used). */
-export function applyShared(code) {
-  const lines = code.split('\n');
-  const out = [];
-  const names = [];
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(SHARED_BEGIN_RE);
-    if (!m) { out.push(lines[i]); continue; }
-    const [, indent, name] = m;
-    const endRe = new RegExp('^[ \\t]*// <<< shared:' + name + '\\s*$');
-    let end = -1;
-    for (let j = i + 1; j < lines.length; j++) {
-      if (endRe.test(lines[j])) { end = j; break; }
-    }
-    if (end < 0) throw new Error('shared:' + name + ': missing "// <<< shared:' + name + '" line');
-    out.push(indent + '// >>> shared:' + name + ' (generated from shared/' + name + '.js; edit that file, then run `npm run sync`)');
-    for (const l of readShared(name).split('\n')) out.push(l ? indent + l : l);
-    out.push(indent + '// <<< shared:' + name);
-    names.push(name);
-    i = end;
-  }
-  return { code: out.join('\n'), names };
 }
 
 /** Increment @version and synchronize the trailing @name version after the tag is updated. */
